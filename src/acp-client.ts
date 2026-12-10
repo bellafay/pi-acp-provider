@@ -17,6 +17,9 @@ import { ACP_AUTH_REQUIRED, ACP_PROTOCOL_VERSION, RPC_INTERNAL_ERROR, errorMessa
 import type { AcpAgentInfo, AcpCommand, AcpSessionConfig, AcpSessionUpdate, AcpStopReason, AcpUsage, JsonObject, JsonValue, RpcId } from "./acp.ts";
 import type { AcpAgentConfig } from "./config.ts";
 
+/** How many tool-call inputs are kept for permission prompts (bounded: one long turn can open thousands). */
+const MAX_REMEMBERED_TOOL_INPUTS = 200;
+
 export interface ServerRequest {
 	method: string;
 	params: unknown;
@@ -303,6 +306,14 @@ export class AcpClient {
 	private readonly turns = new Map<string, PromptRequest>();
 	/** Cancelled prompts whose `cancelled` response has not arrived yet, by session id. */
 	private readonly drains = new Map<string, Drain>();
+	/**
+	 * Latest `rawInput` seen for a tool call, by `sessionId\0toolCallId`.
+	 *
+	 * WHY: some agents send a `session/request_permission` whose `toolCall.rawInput` carries only the
+	 * tool's identity (`ServerName`/`ToolName`) while the actual arguments arrived earlier in a
+	 * `session/update` tool_call. Without this the prompt cannot say what it is asking to approve.
+	 */
+	private readonly toolInputs = new Map<string, JsonValue>();
 	/** The settings changes queued on each session, by session id: each waits for the ones before it. */
 	private readonly settingChanges = new Map<string, Promise<void>>();
 	/** Drain timeouts in a row; a drain that ends in time, or a restart, resets it. */
@@ -466,6 +477,7 @@ export class AcpClient {
 			this.pending.get(drain.requestId)?.reject(new Error(`Session ${sessionId} ended before its cancelled prompt did`));
 		}
 		this.turns.delete(sessionId);
+		this.forgetToolInputs(sessionId);
 		try {
 			this.options.onSessionEnd?.(sessionId);
 		} catch (error) {
@@ -917,6 +929,7 @@ export class AcpClient {
 		if (conn?.ended.has(sessionId)) {
 			return;
 		}
+		this.rememberToolInput(sessionId, isRecord(params.update) ? params.update : undefined);
 		if (conn) {
 			const session = conn.sessions.get(sessionId);
 			const config = session && parseConfigOptionUpdate(params, session.config);
@@ -940,6 +953,50 @@ export class AcpClient {
 		if (update) {
 			turn.onUpdate(update);
 		}
+	}
+
+	/** Remembers a tool call's arguments for the permission prompt; bounded, oldest first. */
+	private rememberToolInput(sessionId: string, update: JsonObject | undefined): void {
+		if (!update || update.sessionUpdate !== "tool_call" || typeof update.toolCallId !== "string") {
+			return;
+		}
+		const raw = update.rawInput;
+		if (raw === undefined) {
+			return;
+		}
+		const key = `${sessionId}\u0000${update.toolCallId}`;
+		this.toolInputs.delete(key);
+		this.toolInputs.set(key, raw);
+		// WHY: a long turn can open thousands of calls; the prompt only ever needs recent ones.
+		while (this.toolInputs.size > MAX_REMEMBERED_TOOL_INPUTS) {
+			const oldest = this.toolInputs.keys().next().value;
+			if (oldest === undefined) {
+				break;
+			}
+			this.toolInputs.delete(oldest);
+		}
+	}
+
+	/** Drops remembered inputs of a session that can no longer ask for anything. */
+	private forgetToolInputs(sessionId: string): void {
+		const prefix = `${sessionId}\u0000`;
+		for (const key of this.toolInputs.keys()) {
+			if (key.startsWith(prefix)) {
+				this.toolInputs.delete(key);
+			}
+		}
+	}
+
+	/** Fills a permission request's `toolCall.rawInput` from the tool call it refers to, when the agent sent none. */
+	private withToolInput(params: JsonObject): JsonObject {
+		const toolCall = isRecord(params.toolCall) ? params.toolCall : undefined;
+		const toolCallId = toolCall && typeof toolCall.toolCallId === "string" ? toolCall.toolCallId : undefined;
+		const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+		if (!toolCall || !toolCallId || sessionId === undefined || toolCall.rawInput !== undefined) {
+			return params;
+		}
+		const remembered = this.toolInputs.get(`${sessionId}\u0000${toolCallId}`);
+		return remembered === undefined ? params : { ...params, toolCall: { ...toolCall, rawInput: remembered } };
 	}
 
 	private async answerServerRequest(conn: Connection, id: RpcId, method: string, params: unknown): Promise<void> {
@@ -968,7 +1025,9 @@ export class AcpClient {
 			const turn = sessionId === undefined ? undefined : this.turns.get(sessionId);
 			const result = await this.options.onServerRequest({
 				method,
-				params,
+				// WHY: the prompt has to name what it is approving, and some agents put the
+				// arguments in the tool_call update rather than in the permission request.
+				params: permission && isRecord(params) ? this.withToolInput(params) : params,
 				sessionId: live ? sessionId : undefined,
 				signal: turn?.signal,
 			});

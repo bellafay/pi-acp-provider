@@ -15,6 +15,13 @@ The permission prompt now says what it is asking to approve.
   so "MCP Tool bash" could mean any command and a human had nothing to judge. Approval was
   therefore a blind click.
 
+- MCP tools wrap their call in `Arguments`; that level is unwrapped so the prompt reads
+  `command=printf X > file` instead of a JSON blob.
+- The client remembers each tool call's latest `rawInput` (bounded to 200, dropped when the
+  session ends). Antigravity's MCP permission requests carry only `ServerName`/`ToolName`,
+  so without this the prompt had a title and nothing else. When a permission request arrives
+  without arguments, the client fills them in from the tool call it names.
+
 ### Fixed
 
 - A permission request whose only "detail" is its own title no longer repeats it
@@ -22,9 +29,10 @@ The permission prompt now says what it is asking to approve.
 
 ### Tests
 
-- Five cases: terminal command line, MCP scalar arguments, object-only arguments,
-  title-equals-detail / no arguments, and truncation of a very long command.
-  356 -> 361, all passing.
+- Six cases: terminal command line, MCP scalar arguments, object-only arguments,
+  title-equals-detail / no arguments, truncation of a very long command, and a permission
+  request that omits its arguments inheriting them from the earlier `tool_call` update.
+  356 -> 362, all passing.
 
 
 ## 2.2.0

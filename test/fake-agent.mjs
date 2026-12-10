@@ -676,6 +676,17 @@ async function handlePrompt(message) {
 
 	let approved = null;
 	if (text.includes("PERMISSION")) {
+		// FAKE_PERMISSION_AFTER_CALL: report the call (with its arguments) BEFORE asking permission,
+		// and ask without arguments — the shape Antigravity uses for MCP tools.
+		if (process.env.FAKE_PERMISSION_AFTER_CALL === "1") {
+			update(sessionId, {
+				sessionUpdate: "tool_call",
+				toolCallId: "t0",
+				title: "MCP Tool bash",
+				status: "pending",
+				rawInput: { ServerName: "pi", ToolName: "bash", Arguments: { command: "rm -rf build" } },
+			});
+		}
 		const response = await askPermission(sessionId, "t0", "rm -rf build");
 		const outcome = response.result?.outcome ?? {};
 		approved = outcome.outcome === "selected" ? outcome.optionId : outcome.outcome ?? "error";

@@ -360,7 +360,9 @@ const PERMISSION_DETAIL_MAX = 240;
  * path, so they are what the prompt has to show.
  */
 function describeToolCall(toolCall: JsonObject): string | undefined {
-	const input = isRecord(toolCall.rawInput) ? toolCall.rawInput : isRecord(toolCall.args) ? toolCall.args : undefined;
+	const raw = isRecord(toolCall.rawInput) ? toolCall.rawInput : isRecord(toolCall.args) ? toolCall.args : undefined;
+	// MCP tools wrap their call in `Arguments`; the command/path lives one level down.
+	const input = raw && isRecord(raw.Arguments) ? raw.Arguments : raw;
 	if (!input) {
 		return undefined;
 	}

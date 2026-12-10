@@ -569,3 +569,19 @@ void test("a very long command line is truncated for the prompt", () => {
 	assert.equal(request.detail.length, 241);
 	assert.ok(request.detail.endsWith("…"));
 });
+
+void test("a permission request that omits arguments inherits them from the tool call it refers to", async () => {
+	const seen: { request?: ReturnType<typeof parsePermissionRequest> } = {};
+	const client = makeClient({
+		// Antigravity's shape: the title names the tool, the arguments live in the tool_call update.
+		agent: { env: { FAKE_PERMISSION_AFTER_CALL: "1", FAKE_PERMISSION_TITLE: "MCP Tool bash" } },
+		onServerRequest: async ({ params }) => {
+			seen.request = parsePermissionRequest(params);
+			return { outcome: { outcome: "selected", optionId: "allow" } };
+		},
+	});
+	await runPrompt(client, "PERMISSION");
+	// WHY: without this the prompt cannot show the command, so approving means approving an unknown action.
+	assert.equal(seen.request?.title, "MCP Tool bash");
+	assert.equal(seen.request?.detail, "rm -rf build");
+});
