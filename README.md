@@ -62,9 +62,11 @@ startup and the provider has no models.
 
 ### Models and thinking level
 
-Models are discovered automatically. When Pi refreshes its model list (at
-interactive startup and whenever `/model` opens), each agent is started and an
-ACP session is opened to read the models it offers. They show up as
+Models are discovered automatically when no catalogue is available, when the
+persisted catalogue has expired, or when Pi requests a forced refresh. On an
+ordinary interactive startup or `/model` open, a catalogue younger than
+`discoveryTtlHours` is reused without starting the agent. A discovery opens an
+ACP session to read the models it offers. They show up as
 `acp/<key>/<model id>`, e.g. `/model acp/copilot/gpt-5`. `acp/<key>` keeps the
 agent's own default. The list is saved, so `pi -p` and offline startups use the
 last one found.
