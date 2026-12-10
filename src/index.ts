@@ -27,7 +27,7 @@ function interactivePolicy(getUi: () => PermissionUi | undefined): PermissionPol
 			return autoReject(request);
 		}
 		const chosen = await ui.select(
-			`${agent.name} permission: ${request.title}`,
+			`${agent.name} permission: ${request.title}${request.detail ? ` — ${request.detail}` : ""}`,
 			request.options.map((option) => option.name),
 			signal ? { signal } : undefined,
 		);

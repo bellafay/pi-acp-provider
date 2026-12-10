@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.3.0
+
+The permission prompt now says what it is asking to approve.
+
+### Added
+
+- `AcpPermissionRequest.detail`: a one-line rendering of the tool call's arguments —
+  the command line for terminal tools (`rawInput.CommandLine`), or the call's scalar
+  arguments (`path=… content=…`), or a bounded JSON dump when the arguments are objects.
+  Capped at 240 characters, with the same clipping marker used elsewhere.
+- The interactive permission dialog renders it: `Antigravity permission: MCP Tool bash —
+  printf X > file`. Before this, the prompt only ever showed the agent's own tool title,
+  so "MCP Tool bash" could mean any command and a human had nothing to judge. Approval was
+  therefore a blind click.
+
+### Fixed
+
+- A permission request whose only "detail" is its own title no longer repeats it
+  (`pwd` / `pwd`), and a call with no usable arguments has no detail at all.
+
+### Tests
+
+- Five cases: terminal command line, MCP scalar arguments, object-only arguments,
+  title-equals-detail / no arguments, and truncation of a very long command.
+  356 -> 361, all passing.
+
+
 ## 2.2.0
 
 Security hardening from the Antigravity ACP isolation audit (`security/antigravity-acp-isolation-20261210`).

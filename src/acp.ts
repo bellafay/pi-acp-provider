@@ -340,7 +340,61 @@ export interface AcpPermissionOption {
 export interface AcpPermissionRequest {
 	/** Title of the tool call asking for permission, for display. */
 	title: string;
+	/**
+	 * One-line rendering of what the tool call will actually do — the command line, or the
+	 * call's scalar arguments. Without it the prompt only says "MCP Tool bash", which a human
+	 * cannot judge. Absent when the agent sent no usable arguments.
+	 */
+	detail: string | undefined;
 	options: Array<AcpPermissionOption>;
+}
+
+/** Longest `detail` rendered into the permission prompt. */
+const PERMISSION_DETAIL_MAX = 240;
+
+/**
+ * Renders a tool call's arguments as one line for the permission prompt.
+ *
+ * WHY: agents name their own tool calls ("pwd", "MCP Tool write") and that title alone does not
+ * let anyone decide whether to allow the action. The arguments carry the command or the target
+ * path, so they are what the prompt has to show.
+ */
+function describeToolCall(toolCall: JsonObject): string | undefined {
+	const input = isRecord(toolCall.rawInput) ? toolCall.rawInput : isRecord(toolCall.args) ? toolCall.args : undefined;
+	if (!input) {
+		return undefined;
+	}
+	const command = optionalString(input.CommandLine) ?? optionalString(input.command);
+	if (command?.trim()) {
+		return clamp(command.trim(), PERMISSION_DETAIL_MAX);
+	}
+	const flat: Array<string> = [];
+	let nested = false;
+	for (const [key, value] of Object.entries(input)) {
+		if (value === null || value === undefined) {
+			continue;
+		}
+		if (typeof value === "object") {
+			nested = true;
+			continue;
+		}
+		const text = String(value).trim();
+		if (text) {
+			flat.push(`${key}=${text}`);
+		}
+	}
+	if (flat.length > 0) {
+		return clamp(flat.join(" "), PERMISSION_DETAIL_MAX);
+	}
+	if (nested) {
+		// Object-only arguments (MCP tools): a bounded JSON dump still beats a bare title.
+		return clamp(JSON.stringify(input), PERMISSION_DETAIL_MAX);
+	}
+	return undefined;
+}
+
+function clamp(text: string, max: number): string {
+	return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
 export type AcpPermissionOutcome = { outcome: "selected"; optionId: string } | { outcome: "cancelled" };
@@ -360,8 +414,11 @@ export function parsePermissionRequest(params: unknown): AcpPermissionRequest | 
 		}
 		options.push({ optionId: option.optionId, name: optionalString(option.name) ?? option.optionId, kind });
 	}
-	const title = (isRecord(params.toolCall) && optionalString(params.toolCall.title)) || "tool";
-	return { title, options };
+	const toolCall = isRecord(params.toolCall) ? params.toolCall : undefined;
+	const title = (toolCall && optionalString(toolCall.title)) || "tool";
+	const detail = toolCall ? describeToolCall(toolCall) : undefined;
+	// WHY: never echo the title a second time when it is all the detail there is ("pwd" / "pwd").
+	return { title, detail: detail && detail !== title ? detail : undefined, options };
 }
 
 /** Selects the first offered option of the given kinds, in preference order. */

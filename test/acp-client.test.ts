@@ -508,3 +508,64 @@ void test("a parent SIGTERM kills every agent and still terminates the host", as
 	}
 	assert.deepEqual(pids.filter(alive), [], "agent processes are gone");
 });
+
+void test("a permission request carries the command it would run", () => {
+	const request = parsePermissionRequest({
+		options: [
+			{ optionId: "allow", name: "Allow", kind: "allow_once" },
+			{ optionId: "deny", name: "Deny", kind: "reject_once" },
+		],
+		toolCall: {
+			title: "pwd",
+			rawInput: { CommandLine: "rm -rf ~/Desktop", WaitMsBeforeAsync: 5000, toolSummary: "Delete folder" },
+		},
+	});
+	assert.ok(request);
+	assert.equal(request.title, "pwd");
+	assert.equal(request.detail, "rm -rf ~/Desktop", "the command line is what a human has to judge");
+});
+
+void test("a permission request for an MCP tool shows its arguments instead of a bare title", () => {
+	const request = parsePermissionRequest({
+		options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+		toolCall: { title: "MCP Tool write", rawInput: { path: "notes.txt", content: "hello" } },
+	});
+	assert.ok(request);
+	assert.equal(request.detail, "path=notes.txt content=hello");
+});
+
+void test("a permission request with object-only arguments falls back to bounded JSON", () => {
+	const request = parsePermissionRequest({
+		options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+		toolCall: { title: "MCP Tool bash", rawInput: { arguments: { command: "ls -la" } } },
+	});
+	assert.ok(request);
+	assert.match(request.detail ?? "", /^\{.*"arguments".*"command".*\}$/);
+	assert.ok((request.detail ?? "").length <= 241);
+});
+
+void test("a permission request never repeats the title as its detail and drops unusable input", () => {
+	const same = parsePermissionRequest({
+		options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+		toolCall: { title: "pwd", rawInput: { CommandLine: "pwd" } },
+	});
+	assert.equal(same?.detail, undefined, "a title-only prompt gained nothing");
+	const none = parsePermissionRequest({ options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }] });
+	assert.equal(none?.detail, undefined);
+	const empty = parsePermissionRequest({
+		options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+		toolCall: { title: "tool", rawInput: {} },
+	});
+	assert.equal(empty?.detail, undefined);
+});
+
+void test("a very long command line is truncated for the prompt", () => {
+	const long = "echo " + "a".repeat(500);
+	const request = parsePermissionRequest({
+		options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+		toolCall: { title: "run", rawInput: { CommandLine: long } },
+	});
+	assert.ok(request?.detail);
+	assert.equal(request.detail.length, 241);
+	assert.ok(request.detail.endsWith("…"));
+});
