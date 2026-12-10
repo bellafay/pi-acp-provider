@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.3.1 - 2026-12-10
+
+### Fixed
+
+- Pi MCP file tools are restricted to the authorized workspace and deny sensitive credential paths.
+- Pi MCP shell calls reject parent-directory/absolute escape attempts, credential-bearing environment expansion, external transfer, and repository publication.
+
+### Tests
+
+- Added workspace-boundary regression coverage for local work, sensitive files, outside paths, and publication attempts.
+
+
 ## 2.3.0
 
 The permission prompt now says what it is asking to approve.

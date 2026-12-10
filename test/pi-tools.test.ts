@@ -16,7 +16,7 @@ import { PiMcpServer, flattenRootCombinators, toMcpTool } from "../src/mcp-serve
 import { LiveTurn, createTurnStore } from "../src/live-turn.ts";
 import type { MessageWriter } from "../src/message-writer.ts";
 import { PendingSteers } from "../src/session-sync.ts";
-import { createPiToolBridge } from "../src/pi-tool-bridge.ts";
+import { createPiToolBridge, piToolScopeViolation } from "../src/pi-tool-bridge.ts";
 import type { AcpClient, SessionInstance } from "../src/acp-client.ts";
 import type { AcpAgentInfo } from "../src/acp.ts";
 import { request as httpRequest } from 'node:http';
@@ -37,6 +37,20 @@ const echoTool: Tool = {
 
 let clock = Date.now();
 const user = (text: string): Message => ({ role: "user", content: [{ type: "text", text }], timestamp: ++clock });
+
+void test("Pi MCP workspace policy allows project-local work and denies sensitive or external paths", () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-acp-scope-"));
+	try {
+		assert.equal(piToolScopeViolation("read", { path: "README.md" }, cwd), undefined);
+		assert.equal(piToolScopeViolation("bash", { command: "npm run typecheck" }, cwd), undefined);
+		assert.match(piToolScopeViolation("read", { path: "/tmp/pi-secret" }, cwd) ?? "", /outside the authorized workspace/);
+		assert.match(piToolScopeViolation("read", { path: ".env" }, cwd) ?? "", /sensitive path/);
+		assert.match(piToolScopeViolation("bash", { command: "cat $HOME/.ssh/id_ed25519" }, cwd) ?? "", /sensitive|credential/);
+		assert.match(piToolScopeViolation("bash", { command: "git push origin main" }, cwd) ?? "", /external network|publication/);
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
 
 /** One provider call with Pi's `tools` (default: echo); returns the final event, which must be `done`. */
 async function step(handle: AcpProviderHandle, messages: Array<Message>, systemPrompt?: string, options: Record<string, unknown> & { tools?: Array<Tool> } = {}) {
@@ -1838,9 +1852,11 @@ async function bridgeHarness(t: TestContext, transport: "http" | "stdio" = "http
 	const bridge = createPiToolBridge({
 		findLive: (predicate) => store.find(predicate),
 		isCurrent: () => {
+
 			lookups++;
 			return true;
 		},
+		getCwd: () => process.cwd(),
 		keysInUse: () => store.keysInUse(),
 		log: undefined,
 	});

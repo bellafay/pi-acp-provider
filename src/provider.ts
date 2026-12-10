@@ -179,7 +179,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 	// process; routing and sync lookups must match the session instance, never the id alone.
 	const syncOf = (turn: LiveTurn): SyncState | undefined => (isCurrent(turn) ? sync.get(turnKey(turn.agent.id, turn.sessionId)) : undefined);
 	const turns = createTurnStore({ pendingSteers, syncOf, reportedWindows, log });
-	const bridge = createPiToolBridge({ findLive: (predicate) => turns.find(predicate), isCurrent, keysInUse: () => turns.keysInUse(), log });
+	const bridge = createPiToolBridge({ findLive: (predicate) => turns.find(predicate), isCurrent, getCwd: () => cwd, keysInUse: () => turns.keysInUse(), log });
 	const { isPiToolPermission, mcpServer, updateServedTools, sessionSetup } = bridge;
 
 	const answerServerRequest = async (

@@ -1,5 +1,7 @@
 import { getCurrentTools } from "@earendil-works/pi-ai";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, relative, resolve } from "node:path";
 import type { AcpClient, SessionInstance, SessionSetup } from "./acp-client.ts";
 import { errorMessage, isRecord, sameJson, structuredToolIdentities } from "./acp.ts";
 import type { JsonObject } from "./acp.ts";
@@ -11,14 +13,68 @@ import { ACP_TOOL_NAME } from "./native-tools.ts";
 import { PI_TOOL_NAME } from "./live-turn.ts";
 import type { LiveTurn } from "./live-turn.ts";
 
+const SENSITIVE_PATH = /(?:^|[\\/])(?:\.env(?:\.|$)|id_(?:rsa|ed25519|ecdsa|dsa)|oauth_creds\.json|google_accounts\.json|cookies(?:-journal)?|login data(?:-journal)?|keychains?|[^\\/]+\.(?:pem|key|p12|pfx))(?:$|[\\/])/i;
+const ABSOLUTE_OUTSIDE_WORKSPACE = /(?:^|[\s'"(=])\/(?:Users|private|tmp|var|etc|System|Library|Volumes|Applications|opt|bin|sbin|usr|dev)(?:[\s'")]|\/|$)/i;
+const PARENT_PATH = /(?:^|[\s'"(=])\.\.(?:[\s'")/]|$)/;
+const SHELL_EXPANSION = /(?:\$\{?(?:HOME|USER|SSH|AWS|OPENAI|ANTHROPIC|GITHUB|GOOGLE|GEMINI)|`|\$\()/i;
+const EXTERNAL_URL = /https?:\/\/(?!localhost(?::|\/)|127\.0\.0\.1(?::|\/)|\[?::1\]?(?::|\/)|192\.168\.)(?:[^\s'"]+)/i;
+const EXTERNAL_COMMAND = /(?:^|[;&|\s])(?:curl|wget|ssh|scp|sftp|rsync|nc|ncat|git\s+(?:clone|fetch|pull|push)|gh)(?:[;&|\s]|$)/i;
+
+function canonicalPath(path: string, cwd: string): string {
+	const candidate = resolve(cwd, path);
+	let existing = candidate;
+	while (!existsSync(existing) && dirname(existing) !== existing) {
+		existing = dirname(existing);
+	}
+	const canonicalExisting = realpathSync(existing);
+	return resolve(canonicalExisting, relative(existing, candidate));
+}
+
+function withinWorkspace(path: string, cwd: string): boolean {
+	const root = realpathSync(cwd);
+	const target = canonicalPath(path, cwd);
+	const rest = relative(root, target);
+	return rest === "" || !/^(?:\.\.(?:[\\/]|$))/.test(rest);
+}
+
+/** Returns a denial reason before a Pi MCP tool can reach the host tool pipeline. */
+export function piToolScopeViolation(name: string, args: JsonObject, cwd: string): string | undefined {
+	const pathValue = typeof args.path === "string" ? args.path : undefined;
+	if (["read", "write", "edit", "grep", "find", "ls"].includes(name) && pathValue) {
+		if (SENSITIVE_PATH.test(pathValue)) {
+			return `sensitive path is not permitted: ${pathValue}`;
+		}
+		if (!withinWorkspace(pathValue, cwd)) {
+			return `path is outside the authorized workspace: ${pathValue}`;
+		}
+	}
+	if (name === "bash" || name === "powershell") {
+		const command = typeof args.command === "string" ? args.command : typeof args.CommandLine === "string" ? args.CommandLine : "";
+		if (SENSITIVE_PATH.test(command)) {
+			return "sensitive file access is not permitted";
+		}
+		if (ABSOLUTE_OUTSIDE_WORKSPACE.test(command) || PARENT_PATH.test(command)) {
+			return "absolute or parent-directory access outside the authorized workspace is not permitted";
+		}
+		if (SHELL_EXPANSION.test(command)) {
+			return "shell expansion of credential-bearing environment variables is not permitted";
+		}
+		if (EXTERNAL_URL.test(command) || EXTERNAL_COMMAND.test(command)) {
+			return "external network, credential transfer, or repository publication is not permitted";
+		}
+	}
+	return undefined;
+}
+
 export function createPiToolBridge(deps: {
 	findLive: (predicate: (turn: LiveTurn) => boolean) => LiveTurn | undefined;
 	isCurrent: (turn: LiveTurn) => boolean;
+	getCwd: () => string;
 	/** Conversations with a live turn or a request setting one up; their tool lists must outlive a session reset. */
 	keysInUse: () => Iterable<string>;
 	log: ((message: string) => void) | undefined;
 }) {
-	const { findLive, isCurrent, keysInUse, log } = deps;
+	const { findLive, isCurrent, getCwd, keysInUse, log } = deps;
 	/** The tools served to each agent in each conversation, by `LiveTurn.key`, from that conversation's latest Pi context. */
 	const served = new Map<string, Array<McpTool>>();
 	/** Minted MCP nonces: their `served` key and, once `session/new` settles, the ACP session they belong to. */
@@ -220,6 +276,10 @@ export function createPiToolBridge(deps: {
 		}
 		if (!(served.get(turn.key) ?? []).some((tool) => tool.name === call.name)) {
 			return Promise.reject(new Error(`Pi has no tool named '${call.name}'.`));
+		}
+		const violation = piToolScopeViolation(call.name, call.arguments, getCwd());
+		if (violation) {
+			return Promise.resolve({ content: [{ type: "text", text: `Denied by Pi ACP workspace policy: ${violation}` }], isError: true });
 		}
 		return turn.handoffPiCall(call.name, call.arguments, call.signal);
 	}
