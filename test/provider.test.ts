@@ -1806,13 +1806,33 @@ void test("a catalogue younger than the TTL is reused without starting the agent
 			publish: async ({ update }) => (update?.(), true),
 		});
 
+	const at = Date.now() - 60 * 60 * 1000;
+	const published: Array<number> = [];
+	const timestamped = async (force?: boolean) =>
+		handle.provider.refreshModels?.({
+			allowNetwork: true,
+			signal: new AbortController().signal,
+			stored: { models: stored, checkedAt: at },
+			...(force !== undefined && { force }),
+			publish: async (publication: { persist?: { checkedAt?: number } | null; update?: () => void }) => {
+				if (typeof publication.persist?.checkedAt === "number") {
+					published.push(publication.persist.checkedAt);
+				}
+				publication.update?.();
+				return true;
+			},
+		});
+
 	await refresh();
 	assert.deepEqual(settings.read(), [], "no model switch: the agent was never started");
+	await timestamped();
+	// WHY: re-stamping a catalogue nobody re-read would keep it fresh forever and freeze the model list.
+	assert.deepEqual(published, [at], "a skipped discovery keeps the catalogue's original timestamp");
 	assert.deepEqual(
 		handle.provider.getModels().map((model) => [model.id, model.contextWindow]),
 		stored.map((model) => [model.id, model.contextWindow]),
 		"the persisted catalogue is what Pi lists");
-	assert.ok(logs.some((message) => /no discovery/.test(message)), logs.join("\n"));
+	assert.ok(logs.some((message) => /reusing it/.test(message)), logs.join("\n"));
 
 	await refresh(true);
 	assert.ok(settings.read().length > 0, "force rediscovers");

@@ -409,10 +409,10 @@ export function createModelCatalog({
 		const checkedAt = context.stored?.checkedAt;
 		const ageMs = typeof checkedAt === "number" ? Date.now() - checkedAt : undefined;
 		const current = discoveryTtlMs > 0 && ageMs !== undefined && ageMs < discoveryTtlMs && context.force !== true;
-		if (current && ageMs !== undefined) {
-			log?.(`using the catalogue persisted ${Math.round(ageMs / 60_000)} min ago; no discovery`);
-		}
-		if (context.allowNetwork && !current) {
+		const age = ageMs === undefined ? "unknown" : `${Math.round(ageMs / 60_000)} min`;
+		log?.(`refresh: network=${context.allowNetwork} force=${context.force === true} catalogue age=${age} ttl=${discoveryTtlMs === 0 ? "off" : `${Math.round(discoveryTtlMs / 3_600_000)} h`}${current ? "; reusing it" : ""}`);
+		const discovered = context.allowNetwork && !current;
+		if (discovered) {
 			await Promise.all(
 				[...agents.values()].map((agent) =>
 					discoverAgent(agent, context.signal, stage).catch((error: unknown) =>
@@ -423,7 +423,9 @@ export function createModelCatalog({
 		}
 		const next = buildModels(stage);
 		await context.publish({
-			persist: { models: next, checkedAt: Date.now() },
+			// WHY only a real discovery advances the timestamp: otherwise every start would re-stamp a catalogue it
+			// never checked, and the list could never grow stale enough to be refreshed again.
+			persist: { models: next, checkedAt: discovered ? Date.now() : (checkedAt ?? Date.now()) },
 			// WARN: the catalogue Pi lists must be the one it persisted, so `next` is installed as built.
 			update: () => {
 				install(stage);
