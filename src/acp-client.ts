@@ -515,9 +515,41 @@ export class AcpClient {
 		return [];
 	}
 
+	/**
+	 * Every command any of this client's sessions advertised, without awaiting a session: used to keep the list
+	 * after a process that was only discovering is closed.
+	 */
+	knownCommands(): Array<AcpCommand> {
+		const seen = new Map<string, AcpCommand>();
+		for (const list of this.conn?.commands.values() ?? []) {
+			for (const command of list) {
+				seen.set(command.name, command);
+			}
+		}
+		return [...seen.values()];
+	}
+
 	/** The current instance of the live session `sessionId`, to bind later calls to it. */
 	instance(sessionId: string): SessionInstance | undefined {
 		return this.conn?.sessions.get(sessionId);
+	}
+
+	/**
+	 * Whether anything other than `conversation` is using this client: a prompt in flight, or any other
+	 * conversation's session (even one that has not prompted yet, since it is about to).
+	 * WHY: it tells a process that exists only for model discovery from one that is doing real work; only the former
+	 * can be closed without losing an agent conversation.
+	 */
+	hasWorkOutside(conversation: string): boolean {
+		if (this.busy.size > 0) {
+			return true;
+		}
+		for (const [name, slot] of this.conn?.slots ?? []) {
+			if (name !== conversation && (slot.session !== null || slot.used)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/** Throws when `instance` is given and the live session `sessionId` is no longer that instance. */

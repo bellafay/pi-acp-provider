@@ -14,6 +14,7 @@ import type { AcpToolArgs, AcpToolState, AwaitTool } from "./native-tools.ts";
 import { compactInput, redactTitle } from "./redact.ts";
 import { MAX_STEER_REJECTIONS, noteStreamed } from "./session-sync.ts";
 import type { PendingSteers, SyncState } from "./session-sync.ts";
+import type { PromptUsageEvent } from "./usage-stats.ts";
 
 /**
  * Tool names and titles agents give calls to Pi's MCP server, as observed:
@@ -141,6 +142,8 @@ interface TurnHost {
 	syncOf: (turn: LiveTurn) => SyncState | undefined;
 	reportedWindows: Map<string, number>;
 	onFinish: (turn: LiveTurn) => void;
+	/** Local accounting for one finished `session/prompt`; never throws into the turn. */
+	onPromptUsage?: ((event: PromptUsageEvent) => void) | undefined;
 	log: ((message: string) => void) | undefined;
 }
 
@@ -236,6 +239,8 @@ export class LiveTurn {
 	#usage: Usage = zeroUsage();
 	/** The agent's latest `usage_update.used`: what its context holds now. */
 	#contextUsed: number | undefined = undefined;
+	/** When the running `session/prompt` was sent, for the local per-prompt timing. */
+	#promptStartedAt: number | undefined = undefined;
 	/** Told to the user when the turn ends in an error, after the error itself. */
 	#notice: string | undefined = undefined;
 	/** A token of the newest Pi request continuing this turn: only that one may attach once its awaits resume. */
@@ -377,6 +382,7 @@ export class LiveTurn {
 
 	startPrompt(prompt: TurnPrompt): void {
 		this.#running = true;
+		this.#promptStartedAt = Date.now();
 		let accepted = false;
 		const accept = (): void => {
 			if (accepted || this.controller.signal.aborted) {
@@ -741,10 +747,38 @@ export class LiveTurn {
 		this.#unbindAbort = () => signal.removeEventListener("abort", onAbort);
 	}
 
+	/**
+	 * Hands one finished prompt to the host's local accounting.
+	 * WHY: a throwing or slow recorder must never turn a finished turn into an error, so it is isolated here.
+	 */
+	#reportPromptUsage(result: { stopReason: string; usage: PromptUsageEvent["usage"] }): void {
+		const sink = this.#host.onPromptUsage;
+		const startedAt = this.#promptStartedAt;
+		this.#promptStartedAt = undefined;
+		if (!sink) {
+			return;
+		}
+		const durationMs = startedAt === undefined ? 0 : Date.now() - startedAt;
+		try {
+			sink({
+				agent: this.agent.id,
+				model: this.modelId,
+				sessionId: this.sessionId,
+				stop: result.stopReason,
+				durationMs,
+				usage: result.usage,
+				contextUsed: this.#contextUsed,
+			});
+		} catch (error) {
+			this.#host.log?.(`usage stats: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
 	#settleTurn(outcome: TurnOutcome): void {
 		this.#running = false;
 		if ("result" in outcome && outcome.result.kind === "finished") {
 			addUsage(this.#usage, outcome.result.usage, this.#contextUsed);
+			this.#reportPromptUsage(outcome.result);
 		}
 		const next = this.#queued.shift();
 		if (next && endedCleanly(outcome) && !this.controller.signal.aborted) {
@@ -788,6 +822,16 @@ export function createTurnStore(deps: Omit<TurnHost, "onFinish">) {
 	};
 	return {
 		get: (key: string) => lives.get(key),
+		/** Turns with a `session/prompt` in flight, for the local concurrency accounting. */
+		running(): number {
+			let count = 0;
+			for (const turn of lives.values()) {
+				if (turn.isRunning) {
+					count++;
+				}
+			}
+			return count;
+		},
 		find(predicate: (turn: LiveTurn) => boolean): LiveTurn | undefined {
 			for (const turn of lives.values()) {
 				if (predicate(turn)) {

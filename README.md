@@ -133,7 +133,29 @@ Global keys:
 | `autoApproveTools` | `ACP_AUTO_APPROVE` | `true` | When `false`, each permission request opens a select dialog (TUI/RPC) or is denied (print/JSON mode). |
 | `handshakeTimeoutMs` | | `30000` | Milliseconds to wait for `initialize`, `session/new`, and model or thinking-level changes. |
 | `nativeTools` | `ACP_NATIVE_TOOLS` | `true` | Show agent tool calls as native Pi tool rows. `false` restores the inline text notices. |
+| `discoveryTtlHours` | `ACP_DISCOVERY_TTL_HOURS` | `12` | Hours a persisted model catalogue is trusted. Within it, a refresh lists the stored catalogue and does not start the agent; `0` rediscovers on every refresh. Pi's `force` refresh always rediscovers. |
+| `usageStats` | `ACP_USAGE_STATS` | `true` | Append one local usage line per finished prompt to `~/.pi/agent/acp-usage/usage.jsonl`. The file holds counts, an agent/model id, a session hash and timings — never prompt or reply text. |
 | | `ACP_DEBUG=1` | off | Wire diagnostics on stderr. |
+
+## Usage accounting
+
+Every finished `session/prompt` appends one JSON line to
+`~/.pi/agent/acp-usage/usage.jsonl` (0600, rotated to `.1` past 5 MiB) with the
+token counts the agent reported — input, output, cache read, cache write,
+thinking — plus the prompt's wall time, its per-session prompt count, the
+concurrency, and the reported context size. What is never written: prompt text,
+reply text, tool arguments, file paths, credentials.
+
+```
+node scripts/acp-usage.mjs                 # per model and per agent
+node scripts/acp-usage.mjs --by-session
+node scripts/acp-usage.mjs --last 20
+```
+
+A count the agent did not report is `null` in the line and `UNKNOWN` in the
+summary, never 0. These are the counts of the prompts this provider sent; the
+agent's own service may make calls the provider cannot see (its internal safety
+or title models), so the ledger is not a quota statement.
 
 ## Behavior
 

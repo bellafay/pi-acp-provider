@@ -7,6 +7,11 @@ export default defineConfig({
 	ignorePatterns: [...(cloudflare.ignorePatterns ?? []), ".agents/**"],
 	overrides: [
 		{
+			// A developer-run summary tool: stdout is its interface.
+			files: ["scripts/**"],
+			rules: { "eslint/no-console": "off" },
+		},
+		{
 			files: ["test/**"],
 			rules: {
 				// Tests build wire fixtures and partial fakes by hand and read private state,

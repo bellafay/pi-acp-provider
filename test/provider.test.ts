@@ -1789,3 +1789,72 @@ void test("Pi's stored catalogue resets startup windows and drops agents it no l
 	assert.deepEqual(handle.provider.getModels().map((model) => [model.id, model.contextWindow]), expected);
 	assert.deepEqual(persisted()?.models.map((model) => [(model as Model<Api>).id, (model as Model<Api>).contextWindow]), expected);
 });
+
+void test("a catalogue younger than the TTL is reused without starting the agent, and force refreshes it", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	const logs: Array<string> = [];
+	const agent = fakeAgent({ env: { FAKE_MODELS: "config", FAKE_SETTINGS_LOG: settings.path } });
+	const handle = makeProvider([agent], { log: (message) => logs.push(message) }, { discoveryTtlHours: 12 });
+	const stored = handle.provider.getModels().map((entry) => ({ ...entry, contextWindow: 50_000 }));
+	const refresh = (force?: boolean) =>
+		handle.provider.refreshModels?.({
+			allowNetwork: true,
+			signal: new AbortController().signal,
+			stored: { models: stored, checkedAt: Date.now() },
+			...(force !== undefined && { force }),
+			publish: async ({ update }) => (update?.(), true),
+		});
+
+	await refresh();
+	assert.deepEqual(settings.read(), [], "no model switch: the agent was never started");
+	assert.deepEqual(
+		handle.provider.getModels().map((model) => [model.id, model.contextWindow]),
+		stored.map((model) => [model.id, model.contextWindow]),
+		"the persisted catalogue is what Pi lists");
+	assert.ok(logs.some((message) => /no discovery/.test(message)), logs.join("\n"));
+
+	await refresh(true);
+	assert.ok(settings.read().length > 0, "force rediscovers");
+});
+
+void test("a process that only listed models is closed, one that ran a prompt is kept", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	const logs: Array<string> = [];
+	const handle = makeProvider([fakeAgent({ env: { FAKE_MODELS: "config", FAKE_SETTINGS_LOG: settings.path } })], {
+		log: (message) => logs.push(message),
+	});
+	await handle.provider.refreshModels?.(storeContext().context);
+	await until(() => logs.some((message) => /closed a process that had only listed models/.test(message)), "the idle discovery process to close");
+	// WHY: the agent's slash commands arrived on the closed process; Pi's completion still knows them.
+	assert.ok((await handle.commands("fake")).some((command) => command.name === "context"), "the commands outlive the process");
+
+	const usedLogs: Array<string> = [];
+	const used = makeProvider([fakeAgent({ env: { FAKE_MODELS: "config" } })], { log: (message) => usedLogs.push(message) });
+	assert.ok((await lastEvent(used, "hi"))?.type === "done", "the turn ran on the agent");
+	await used.provider.refreshModels?.(storeContext().context);
+	await new Promise((resolve) => setTimeout(resolve, 3000));
+	assert.equal(usedLogs.some((message) => /closed a process that had only listed models/.test(message)), false, "the process that ran the turn is still there");
+});
+
+void test("a finished prompt appends one local usage line, and the file holds no conversation text", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "acp-usage-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const path = join(dir, "usage.jsonl");
+	const handle = makeProvider([fakeAgent()], { usageStatsPath: path });
+	const last = await lastEvent(handle, "USAGE please");
+	assert.ok(last?.type === "done", `the request ends with ${last?.type}`);
+	const lines = readFileSync(path, "utf8").trim().split("\n");
+	assert.equal(lines.length, 1, "one line per finished prompt");
+	const sample = JSON.parse(lines[0] ?? "{}");
+	assert.equal(sample.agent, "fake");
+	assert.equal(sample.reported, true);
+	assert.deepEqual([sample.input, sample.output, sample.cacheRead, sample.cacheWrite], [10, 20, 30_000, 40]);
+	assert.equal(sample.contextUsed, 1234);
+	assert.equal(sample.sessionPrompts, 0, "the first prompt of a session");
+	assert.equal(sample.retries, 0);
+	assert.match(sample.session, /^[0-9a-f]{12}$/, "the session is a short hash, not an id");
+	assert.equal(sample.cacheHitRate, 30_000 / 30_050);
+	assert.equal(lines[0]?.includes("please"), false, "no prompt text is written");
+});

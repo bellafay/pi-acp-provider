@@ -1,5 +1,37 @@
 # Changelog
 
+## 2.4.0 - 2026-12-10
+
+Fewer agent starts and fewer model switches for the same work, plus local accounting.
+
+### Added
+
+- `usageStats` (default on) and `scripts/acp-usage.mjs`: one JSON line per finished prompt
+  with input/output/cache read/cache write/thinking tokens, wall time, per-session prompt
+  count, concurrency and reported context size. Counts the agent did not report are `null`
+  and summarized as `UNKNOWN`; no prompt, reply, tool argument or credential is written.
+- `thoughtTokens` (and the `thoughtsTokens` spelling) are parsed from the prompt result
+  instead of being dropped, so a turn's thinking budget is visible to the ledger.
+- `discoveryTtlHours` (default 12, `ACP_DISCOVERY_TTL_HOURS`): a persisted catalogue younger
+  than the TTL is listed as-is, without starting the agent. `0` restores the old behaviour.
+- `AcpClient.hasWorkOutside()` and the provider's idle release: an agent process that exists
+  only because of model discovery is closed after a short grace period, and the slash commands
+  it advertised are kept for completion.
+
+### Fixed
+
+- A Pi start no longer re-runs model discovery three times in a minute (measured: 24
+  `session/set_config_option` calls with no prompt). The TTL check makes the later refreshes
+  reuse the published catalogue.
+- An agent process is no longer kept alive just to list models. Measured on Antigravity: two
+  processes with zero prompts each polled `fetchAvailableModels` + `loadCodeAssist` every
+  ~6 minutes, and a used session spent 42 such pairs for 4 model calls in 4 hours.
+
+### Unchanged by design
+
+- No retry, no re-send: a prompt is never submitted twice by this provider, and a cancelled
+  turn still propagates `session/cancel`.
+
 ## 2.3.1 - 2026-12-10
 
 ### Fixed

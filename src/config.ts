@@ -70,6 +70,13 @@ export interface AcpProviderConfig {
 	debug: boolean;
 	/** Show agent tool calls as native Pi tool rows (`ACP_NATIVE_TOOLS`); inline text otherwise. */
 	nativeTools: boolean;
+	/**
+	 * Hours a persisted model catalogue is trusted before the provider opens an agent to list models again
+	 * (`ACP_DISCOVERY_TTL_HOURS`). `0` rediscovers on every refresh, as before this option existed.
+	 */
+	discoveryTtlHours: number;
+	/** Append one local, content-free usage line per finished prompt (`ACP_USAGE_STATS`). */
+	usageStats: boolean;
 }
 
 export type AcpAgentSettings = Partial<Omit<AcpAgentConfig, "id" | "command">> & { command: string };
@@ -80,12 +87,17 @@ export type AcpSettings = Partial<{
 	autoApproveTools: boolean;
 	handshakeTimeoutMs: number;
 	nativeTools: boolean;
+	discoveryTtlHours: number;
+	usageStats: boolean;
 }>;
 
 const DEFAULTS = {
 	autoApproveTools: true,
 	handshakeTimeoutMs: 30_000,
 	nativeTools: true,
+	/** A day is longer than a model list lives; a shorter one would pay the discovery cost for no news. */
+	discoveryTtlHours: 12,
+	usageStats: true,
 } as const;
 
 /** The MCP server name Pi's tools are served under. */
@@ -217,6 +229,13 @@ export function parseSettings(value: unknown): AcpSettings {
 	if (typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0) {
 		settings.handshakeTimeoutMs = timeout;
 	}
+	const ttl = value.discoveryTtlHours;
+	if (typeof ttl === "number" && Number.isFinite(ttl) && ttl >= 0) {
+		settings.discoveryTtlHours = ttl;
+	}
+	if (typeof value.usageStats === "boolean") {
+		settings.usageStats = value.usageStats;
+	}
 	return settings;
 }
 
@@ -242,6 +261,15 @@ function parseBooleanFlag(value: string | undefined): boolean | undefined {
 		default:
 			return undefined;
 	}
+}
+
+/** A non-negative hour count from an env var; anything else leaves the setting alone. */
+function parseHours(value: string | undefined): number | undefined {
+	if (value === undefined || value.trim() === "") {
+		return undefined;
+	}
+	const hours = Number(value);
+	return Number.isFinite(hours) && hours >= 0 ? hours : undefined;
 }
 
 /** Merges plain objects key by key; any other value in `override` replaces the base one. */
@@ -298,5 +326,7 @@ export function resolveConfig({
 		handshakeTimeoutMs: settings.handshakeTimeoutMs ?? DEFAULTS.handshakeTimeoutMs,
 		debug: parseBooleanFlag(env.ACP_DEBUG) ?? false,
 		nativeTools: parseBooleanFlag(env.ACP_NATIVE_TOOLS) ?? settings.nativeTools ?? DEFAULTS.nativeTools,
+		discoveryTtlHours: parseHours(env.ACP_DISCOVERY_TTL_HOURS) ?? settings.discoveryTtlHours ?? DEFAULTS.discoveryTtlHours,
+		usageStats: parseBooleanFlag(env.ACP_USAGE_STATS) ?? settings.usageStats ?? DEFAULTS.usageStats,
 	};
 }

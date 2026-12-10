@@ -47,6 +47,7 @@ import type { AwaitTool } from "./native-tools.ts";
 import { PendingSteers, buildPromptBlocks, diverged, keepConfirmed, newSyncState, partsInSerialized, requestUsers, tailStart } from "./session-sync.ts";
 import type { PromptPart, SentBlock, SyncState } from "./session-sync.ts";
 import { createTurnStore } from "./live-turn.ts";
+import { createUsageRecorder } from "./usage-stats.ts";
 import type { Continuation, LiveTurn } from "./live-turn.ts";
 import { createPiToolBridge } from "./pi-tool-bridge.ts";
 import { conversation, messageKey, tagged, transcriptOf, userBlocks } from "./transcript.ts";
@@ -77,6 +78,11 @@ export interface AcpProviderOptions {
 	maxLineBytes?: number;
 	/** Records of the persisted catalogue, listed from registration instead of after Pi's first model refresh. */
 	storedModels?: ReadonlyArray<unknown> | undefined;
+	/**
+	 * File the local per-prompt usage samples are appended to. Omit to disable recording.
+	 * WHY: it is passed in rather than resolved here so the tests never write into the real agent directory.
+	 */
+	usageStatsPath?: string | undefined;
 }
 
 export interface AcpProviderHandle {
@@ -142,6 +148,12 @@ function serializePayload(hooked: unknown): SerializedPayload {
 	return { wire, prompt: sent.map((block, index) => ({ block: sources.get(index), text: JSON.stringify(block) })) };
 }
 
+/**
+ * How long a process that only listed models is kept: long enough for the agent to report its slash commands, short
+ * enough that an unused agent does not sit in its polling loop.
+ */
+const IDLE_RELEASE_GRACE_MS = 2500;
+
 /** Whether `turn`'s session is still the one its agent client holds under that id. */
 const isCurrent = (turn: LiveTurn): boolean => turn.instance !== undefined && turn.instance === turn.acp.instance(turn.sessionId);
 
@@ -167,18 +179,63 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		storedModels: options.storedModels,
 		agents,
 		getClient: (agent) => getClient(agent),
+		/**
+		 * WHY: discovery reads only the agent's model list, yet a client kept for it holds an agent process open for
+		 * the whole Pi session, and that process keeps polling the agent's service (measured on Antigravity: 42
+		 * `fetchAvailableModels` + `loadCodeAssist` pairs for 4 model calls in one 4-hour session, and 4 pairs each
+		 * from two processes that never sent a single prompt). A process with nothing but discovery behind it is
+		 * closed; a real prompt spawns its own again when the model is actually used.
+		 */
+		releaseIdleClient: (agent, conversation) => {
+			// WHY a grace period: an agent reports its slash commands a moment after `session/new`, and a prompt may
+			// follow a refresh immediately; closing at once would lose the commands and could close under a turn.
+			const timer = setTimeout(() => {
+				idleReleases.delete(timer);
+				const client = clients.get(agent.id);
+				if (!client || client.hasWorkOutside(conversation)) {
+					return;
+				}
+				// The commands arrived on the discovery session; keep them so a Pi completion neither loses them
+				// nor has to start a process to ask again.
+				const commands = client.knownCommands();
+				if (commands.length > 0) {
+					knownCommands.set(agent.id, commands);
+				}
+				clients.delete(agent.id);
+				try {
+					client.dispose();
+					log?.(`${agent.id}: closed a process that had only listed models`);
+				} catch (error) {
+					log?.(`${agent.id}: could not close the idle discovery process: ${errorMessage(error)}`);
+				}
+			}, IDLE_RELEASE_GRACE_MS);
+			timer.unref();
+			idleReleases.add(timer);
+		},
+		discoveryTtlMs: options.config.discoveryTtlHours * 60 * 60 * 1000,
 		log,
 	});
 	let cwd = process.cwd();
 	/** One client (and agent process) per agent, spawned on first use. */
 	const clients = new Map<string, AcpClient>();
+	/** Slash commands the agent advertised, kept when the process that reported them is closed. */
+	const knownCommands = new Map<string, Array<AcpCommand>>();
+	/** Pending "close the process that only discovered" timers, cleared on dispose. */
+	const idleReleases = new Set<NodeJS.Timeout>();
 	/** What each ACP session has seen, by `turnKey(agent id, session id)`: session ids collide across agents. */
 	const sync = new Map<string, SyncState>();
 	const pendingSteers = new PendingSteers();
 	// WARN: session ids repeat once an agent respawns, and a turn parked at a Pi tool call outlives its
 	// process; routing and sync lookups must match the session instance, never the id alone.
 	const syncOf = (turn: LiveTurn): SyncState | undefined => (isCurrent(turn) ? sync.get(turnKey(turn.agent.id, turn.sessionId)) : undefined);
-	const turns = createTurnStore({ pendingSteers, syncOf, reportedWindows, log });
+	const usage = options.usageStatsPath ? createUsageRecorder({ path: options.usageStatsPath, log }) : undefined;
+	const turns = createTurnStore({
+		pendingSteers,
+		syncOf,
+		reportedWindows,
+		log,
+		onPromptUsage: (event) => usage?.record({ ...event, concurrency: Math.max(1, turns.running()) }),
+	});
 	const bridge = createPiToolBridge({ findLive: (predicate) => turns.find(predicate), isCurrent, getCwd: () => cwd, keysInUse: () => turns.keysInUse(), log });
 	const { isPiToolPermission, mcpServer, updateServedTools, sessionSetup } = bridge;
 
@@ -705,8 +762,15 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		},
 		agentFor: (modelId) => parseModelId(modelId, agents)?.agent.id,
 		awaitTool: turns.awaitTool,
-		commands: async (agentId) => (await clients.get(agentId)?.currentCommands()) ?? [],
+		commands: async (agentId) => {
+			const live = await clients.get(agentId)?.currentCommands();
+			return live && live.length > 0 ? live : (knownCommands.get(agentId) ?? []);
+		},
 		dispose(): void {
+			for (const timer of idleReleases) {
+				clearTimeout(timer);
+			}
+			idleReleases.clear();
 			turns.abortAll();
 			for (const client of clients.values()) {
 				client.dispose();

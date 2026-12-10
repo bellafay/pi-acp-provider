@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import type { Api, AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Model } from "@earendil-works/pi-ai";
 import { createAcpProvider } from "../src/provider.ts";
 import type { AcpProviderHandle, AcpProviderOptions } from "../src/provider.ts";
-import type { AcpAgentConfig } from "../src/config.ts";
+import type { AcpAgentConfig, AcpProviderConfig } from "../src/config.ts";
 
 export const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
 
@@ -46,9 +46,23 @@ export function createProviderFactory(defaultNativeTools: boolean) {
 			handle.dispose();
 		}
 	});
-	return (agents: Array<AcpAgentConfig> = [fakeAgent()], extra: Omit<AcpProviderOptions, "config"> = {}): AcpProviderHandle => {
+	return (
+		agents: Array<AcpAgentConfig> = [fakeAgent()],
+		extra: Omit<AcpProviderOptions, "config"> = {},
+		configOverrides: Partial<AcpProviderConfig> = {},
+	): AcpProviderHandle => {
 		const handle = createAcpProvider({
-			config: { agents, autoApproveTools: true, handshakeTimeoutMs: 8000, debug: false, nativeTools: defaultNativeTools },
+			config: {
+				agents,
+				autoApproveTools: true,
+				handshakeTimeoutMs: 8000,
+				debug: false,
+				nativeTools: defaultNativeTools,
+				// WHY 0 in tests: every test that refreshes wants discovery to actually run.
+				discoveryTtlHours: 0,
+				usageStats: false,
+				...configOverrides,
+			},
 			...extra,
 		});
 		handles.push(handle);

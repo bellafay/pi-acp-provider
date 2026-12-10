@@ -76,6 +76,9 @@ export default function acpExtension(pi: ExtensionAPI): void {
 		config,
 		log,
 		storedModels: loadStoredModels(log),
+		// WHY under the agent directory: it is the one writable place this extension already trusts, and the
+		// file holds only counts, ids and timings.
+		usageStatsPath: config.usageStats ? join(getAgentDir(), "acp-usage", "usage.jsonl") : undefined,
 		...(!config.autoApproveTools && { permissionPolicy: interactivePolicy(() => ui) }),
 		// Without the active mirror tool, Pi would answer the tool calls with "not found".
 		nativeTools: () => config.nativeTools && pi.getActiveTools().includes(ACP_TOOL_NAME),

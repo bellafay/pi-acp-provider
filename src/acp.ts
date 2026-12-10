@@ -640,6 +640,12 @@ export interface AcpUsage {
 	output: number;
 	cacheRead: number;
 	cacheWrite: number;
+	/**
+	 * Reasoning tokens the agent billed for this turn, when it reports them.
+	 * WHY: Antigravity reports `thoughtTokens` on every `session/prompt` result and it is billed as output;
+	 * dropping it made local accounting understate a turn by the whole thinking budget.
+	 */
+	thought: number;
 }
 
 /** A token count as the agent reported it when positive and finite, else 0. */
@@ -655,6 +661,8 @@ export function parsePromptUsage(result: unknown): AcpUsage | undefined {
 		output: tokenCount(usage.outputTokens),
 		cacheRead: tokenCount(usage.cachedReadTokens),
 		cacheWrite: tokenCount(usage.cachedWriteTokens),
+		// WHY: both spellings are in the wild for the same count; ACP leaves `usage` unstable.
+		thought: tokenCount(usage.thoughtTokens) || tokenCount(usage.thoughtsTokens),
 	};
 }
 

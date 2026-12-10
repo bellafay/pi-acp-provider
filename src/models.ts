@@ -139,12 +139,25 @@ export function createModelCatalog({
 	storedModels,
 	agents,
 	getClient,
+	releaseIdleClient,
+	discoveryTtlMs = 0,
 	log,
 }: {
 	/** Records of the `acp` catalogue Pi persisted, seeded before the first discovery; none when unknown. */
 	storedModels?: ReadonlyArray<unknown> | undefined;
 	agents: ReadonlyMap<string, AcpAgentConfig>;
 	getClient: (agent: AcpAgentConfig) => AcpClient;
+	/**
+	 * Called once an agent's discovery pass is over, with the conversation its session belongs to: the caller may
+	 * close a client that exists only because of that discovery. It must leave a client alone when any other
+	 * conversation has a session (`AcpClient.hasWorkOutside`).
+	 */
+	releaseIdleClient?: ((agent: AcpAgentConfig, discoveryConversation: string) => void) | undefined;
+	/**
+	 * How long a persisted catalogue counts as current, so a refresh within it costs no process start and no
+	 * model switching. `0` disables the shortcut; `context.force` always overrides it.
+	 */
+	discoveryTtlMs?: number;
 	log: ((message: string) => void) | undefined;
 }) {
 	/** Each agent's models from discovery (or the persisted catalog); default model only until then. */
@@ -313,9 +326,29 @@ export function createModelCatalog({
 		await acp.setSessionSetting(sessionId, "thoughtLevel", value, signal, instance);
 	}
 
+	/** Discovery passes in flight per agent, so a client is released only once the last one is done with it. */
+	const discovering = new Map<string, number>();
+
 	/** Lists one agent's models from its own discovery session, without interactive sign-in. */
 	async function discoverAgent(agent: AcpAgentConfig, signal: AbortSignal, stage: CatalogueStage): Promise<void> {
 		const acp = getClient(agent);
+		discovering.set(agent.id, (discovering.get(agent.id) ?? 0) + 1);
+		try {
+			await discoverAgentOn(agent, acp, signal, stage);
+		} finally {
+			const left = (discovering.get(agent.id) ?? 1) - 1;
+			if (left > 0) {
+				discovering.set(agent.id, left);
+			} else {
+				discovering.delete(agent.id);
+				// WHY after the count is back to zero: a superseded refresh can still be finishing on the same client.
+				releaseIdleClient?.(agent, DISCOVERY_CONVERSATION);
+			}
+		}
+	}
+
+	/** One discovery pass over `acp`, whose client the caller keeps (see `releaseIdleClient`). */
+	async function discoverAgentOn(agent: AcpAgentConfig, acp: AcpClient, signal: AbortSignal, stage: CatalogueStage): Promise<void> {
 		const sessionId = await acp.ensureSession({ signal, authenticate: false, conversation: DISCOVERY_CONVERSATION });
 		const config = acp.sessionConfig(sessionId);
 		const choices = config?.model?.choices ?? [];
@@ -369,7 +402,17 @@ export function createModelCatalog({
 	const refreshModels = async (context: RefreshModelsContext): Promise<void> => {
 		const stage = newStage();
 		restore(context.stored?.models ?? [], stage);
-		if (context.allowNetwork) {
+		// WHY: Pi runs a network refresh at every start, and each one used to re-open a session and switch through
+		// every offered model (measured: three full sweeps, 24 `session/set_config_option` calls, in the first
+		// minute of one session). The persisted catalogue already carries each model's thinking levels, so a
+		// fresh one is published back unchanged, and the agent process is not started at all.
+		const checkedAt = context.stored?.checkedAt;
+		const ageMs = typeof checkedAt === "number" ? Date.now() - checkedAt : undefined;
+		const current = discoveryTtlMs > 0 && ageMs !== undefined && ageMs < discoveryTtlMs && context.force !== true;
+		if (current && ageMs !== undefined) {
+			log?.(`using the catalogue persisted ${Math.round(ageMs / 60_000)} min ago; no discovery`);
+		}
+		if (context.allowNetwork && !current) {
 			await Promise.all(
 				[...agents.values()].map((agent) =>
 					discoverAgent(agent, context.signal, stage).catch((error: unknown) =>

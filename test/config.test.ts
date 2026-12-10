@@ -10,6 +10,10 @@ void test("defaults apply when nothing is configured", () => {
 		handshakeTimeoutMs: 30_000,
 		debug: false,
 		nativeTools: true,
+		// WHY these defaults: a persisted catalogue is trusted for half a day, and local usage accounting is on
+		// but writes nothing until a prompt finishes.
+		discoveryTtlHours: 12,
+		usageStats: true,
 	});
 });
 
