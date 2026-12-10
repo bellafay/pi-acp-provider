@@ -1,6 +1,8 @@
 # Mac Studio Antigravity ACP × Pi 安全加固交接
 
-**状态：`YOLO_AUTO_EXECUTION_ACCEPTED`**
+> 历史快照：本文记录 2026-12-10 安全加固验收时的 Provider 2.3.1 状态；随后已安装 2.4.0 效率优化候选。当前效率与额度统计口径以 `~/.pi-adhoc/pi-acp-quota-efficiency-20261210-HANDOFF.md` 和本仓库 `README.md` 为准。
+
+**状态：`YOLO_AUTO_EXECUTION_ACCEPTED`（安全验收快照，非当前 Provider 版本声明）**
 
 - 日期：2026-12-10
 - 分支：`audit/antigravity-acp-yolo-20261210`
@@ -54,9 +56,9 @@ bash tests/run-all.sh
 /Users/bella/.pi-adhoc/pi-acp-phase2-20261210/reports/run-all-summary.json
 ```
 
-## 当前本机配置
+## 当时本机配置（历史快照）
 
-- Provider 已切换到：`/Users/bella/.pi/agent/local-builds/pi-acp-provider-2.3.1`
+- 当时 Provider 已切换到：`/Users/bella/.pi/agent/local-builds/pi-acp-provider-2.3.1`
 - `autoApproveTools: true`
 - `nativeTools: true`
 - `piTools: "pi"`
