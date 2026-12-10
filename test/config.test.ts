@@ -23,11 +23,35 @@ void test("agents resolve with defaults for optional fields", () => {
 		}),
 		env: {},
 	});
-	const baseline = { piTools: "both", mcpTransport: "stdio", systemPrompt: "prompt", sessionMeta: undefined, ownToolsOffMeta: undefined };
+	const baseline = {
+		piTools: "both" as const,
+		mcpTransport: "stdio" as const,
+		systemPrompt: "prompt" as const,
+		sessionMeta: undefined,
+		ownToolsOffMeta: undefined,
+		envAllowlist: undefined,
+	};
 	assert.deepEqual(config.agents, [
 		{ id: "copilot", name: "copilot", command: "copilot", args: ["--acp"], env: {}, authMethod: undefined, ...baseline },
 		{ id: "gemini", name: "Gemini", command: "gemini", args: [], env: { DEBUG: "0" }, authMethod: "oauth-personal", ...baseline },
 	]);
+});
+
+void test("envAllowlist is parsed per agent and left undefined when absent", () => {
+	const config = resolveConfig({
+		settings: parseSettings({
+			agents: {
+				isolated: { command: "agy", args: ["acp"], envAllowlist: ["HOME", "PATH", "TMPDIR"] },
+				plain: { command: "agy", args: ["acp"] },
+				broken: { command: "agy", envAllowlist: "HOME" },
+			},
+		}),
+		env: {},
+	});
+	const byId = Object.fromEntries(config.agents.map((agent) => [agent.id, agent]));
+	assert.deepEqual(byId.isolated?.envAllowlist, ["HOME", "PATH", "TMPDIR"]);
+	assert.equal(byId.plain?.envAllowlist, undefined);
+	assert.equal(byId.broken?.envAllowlist, undefined);
 });
 
 void test("environment overrides settings", () => {

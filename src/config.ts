@@ -43,6 +43,13 @@ export interface AcpAgentConfig {
 	command: string;
 	args: Array<string>;
 	env: Record<string, string>;
+	/**
+	 * When set, the agent process gets an EMPTY environment plus exactly these
+	 * variables (those present in Pi's environment) plus `env`. Anything not named
+	 * here — Pi's own state, proxies, provider keys, CI secrets — is dropped.
+	 * Unset keeps the historical behaviour of inheriting Pi's whole environment.
+	 */
+	envAllowlist: Array<string> | undefined;
 	/** `authenticate` method to use when the agent reports `auth_required`. */
 	authMethod: string | undefined;
 	piTools: PiToolsMode;
@@ -160,6 +167,9 @@ function parseAgent(value: unknown): AcpAgentSettings | undefined {
 	if (env) {
 		agent.env = env;
 	}
+	if (isStringArray(value.envAllowlist)) {
+		agent.envAllowlist = value.envAllowlist;
+	}
 	if (typeof value.authMethod === "string" && value.authMethod) {
 		agent.authMethod = value.authMethod;
 	}
@@ -264,6 +274,7 @@ function resolveAgent(id: string, agent: AcpAgentSettings): AcpAgentConfig {
 		command: agent.command,
 		args: agent.args ?? [],
 		env: { ...preset.env, ...agent.env },
+		envAllowlist: agent.envAllowlist,
 		authMethod: agent.authMethod,
 		piTools: agent.piTools ?? preset.piTools ?? BASELINE.piTools,
 		mcpTransport: agent.mcpTransport ?? preset.mcpTransport ?? BASELINE.mcpTransport,

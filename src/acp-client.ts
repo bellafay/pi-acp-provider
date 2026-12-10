@@ -30,7 +30,7 @@ export interface ServerRequest {
 export type ServerRequestHandler = (request: ServerRequest) => Promise<JsonValue>;
 
 export interface AcpClientOptions {
-	agent: Pick<AcpAgentConfig, "name" | "command" | "args" | "env" | "authMethod">;
+	agent: Pick<AcpAgentConfig, "name" | "command" | "args" | "env" | "envAllowlist" | "authMethod">;
 	cwd: string;
 	/** Bounds `initialize`, `session/new`, and session setting changes. */
 	handshakeTimeoutMs: number;
@@ -731,11 +731,34 @@ export class AcpClient {
 		}
 	}
 
+	/**
+	 * The environment the agent process is started with.
+	 *
+	 * With `agent.envAllowlist` set, the child gets nothing but the named variables
+	 * that Pi itself has (plus `agent.env`), so Pi's proxies, provider keys and
+	 * unrelated secrets never reach the agent. PATH is not added implicitly: an
+	 * allowlist that omits it starts the agent without one, which fails closed rather
+	 * than silently falling back to the inherited environment.
+	 */
+	envFor(agent: Pick<AcpAgentConfig, "env" | "envAllowlist">): NodeJS.ProcessEnv {
+		if (!agent.envAllowlist) {
+			return { ...process.env, ...agent.env };
+		}
+		const env: NodeJS.ProcessEnv = {};
+		for (const name of agent.envAllowlist) {
+			const value = process.env[name];
+			if (value !== undefined) {
+				env[name] = value;
+			}
+		}
+		return { ...env, ...agent.env };
+	}
+
 	private connect(): Connection {
 		const { agent } = this.options;
 		const proc = spawn(agent.command, agent.args, {
 			cwd: this.cwd,
-			env: { ...process.env, ...agent.env },
+			env: this.envFor(agent),
 			// Own process group, so the whole tree can be killed at once.
 			detached: !IS_WINDOWS,
 		});

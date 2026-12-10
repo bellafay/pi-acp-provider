@@ -29,7 +29,15 @@ function makeClient(
 ): AcpClient {
 	const { agent, ...rest } = overrides;
 	const client = new AcpClient({
-		agent: { name: "Fake agent", command: process.execPath, args: [fakePath], env: {}, authMethod: undefined, ...agent },
+		agent: {
+			name: "Fake agent",
+			command: process.execPath,
+			args: [fakePath],
+			env: {},
+			envAllowlist: undefined,
+			authMethod: undefined,
+			...agent,
+		},
 		cwd: process.cwd(),
 		handshakeTimeoutMs: 8000,
 		onServerRequest: approveAll,
@@ -53,6 +61,36 @@ async function runPrompt(client: AcpClient, text: string, signal?: AbortSignal) 
 	const reply = updates.flatMap((update) => (update.type === "agent_message_chunk" ? [update.text] : [])).join("");
 	return { result, updates, reply };
 }
+
+void test("envFor with an allowlist drops every other inherited variable", () => {
+	process.env.PHASE2_KEEP = "keep";
+	process.env.PHASE2_DROP = "drop";
+	try {
+		const client = makeClient();
+		const isolated = client.envFor({ env: { EXTRA: "1" }, envAllowlist: ["PHASE2_KEEP", "PHASE2_ABSENT"] });
+		assert.equal(isolated.PHASE2_KEEP, "keep", "an allowlisted variable is forwarded");
+		assert.equal(isolated.EXTRA, "1", "agent.env is applied on top of the allowlist");
+		assert.equal(isolated.PHASE2_DROP, undefined, "a non-allowlisted variable must not leak");
+		assert.equal(isolated.PATH, undefined, "PATH is not implied; an allowlist that omits it fails closed");
+		assert.deepEqual(Object.keys(isolated).sort(), ["EXTRA", "PHASE2_KEEP"]);
+	} finally {
+		delete process.env.PHASE2_KEEP;
+		delete process.env.PHASE2_DROP;
+	}
+});
+
+void test("envFor without an allowlist keeps the historical full inheritance", () => {
+	process.env.PHASE2_KEEP = "keep";
+	try {
+		const client = makeClient();
+		const inherited = client.envFor({ env: { EXTRA: "1" }, envAllowlist: undefined });
+		assert.equal(inherited.PHASE2_KEEP, "keep");
+		assert.equal(inherited.EXTRA, "1");
+		assert.ok(inherited.PATH, "PATH still comes from Pi's environment by default");
+	} finally {
+		delete process.env.PHASE2_KEEP;
+	}
+});
 
 void test("initialize handshake reaches ready", async () => {
 	const client = makeClient();

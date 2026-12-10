@@ -28,6 +28,7 @@ export function fakeAgent(overrides: Partial<AcpAgentConfig> = {}): AcpAgentConf
 		command: process.execPath,
 		args: [fakePath],
 		env: {},
+		envAllowlist: undefined,
 		authMethod: undefined,
 		piTools: "off",
 		mcpTransport: "stdio",

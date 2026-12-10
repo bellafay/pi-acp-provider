@@ -106,6 +106,7 @@ Per-agent keys:
 | `args` | no | Arguments, e.g. the agent's ACP flag. Default `[]`. |
 | `name` | no | Display name in the model picker and messages. Default: the key. |
 | `env` | no | Extra environment variables for the agent process. |
+| `envAllowlist` | no | Names of Pi environment variables the agent process may inherit. When set, the agent starts with an EMPTY environment plus exactly these (those Pi actually has) plus `env`; everything else — Pi's own state, proxies, provider keys, CI secrets — is dropped. `PATH` is not implied, so name it explicitly. Unset inherits Pi's whole environment, as before. |
 | `authMethod` | no | ACP `authenticate` method id to use when the agent reports `auth_required` (see Auth below). |
 | `piTools` | no | `both` (Pi's tools next to the agent's own), `pi` (Pi's tools only; needs `ownToolsOffMeta`), or `off`. |
 | `mcpTransport` | no | `stdio` or `http` for Pi's MCP server. `http` falls back to stdio when the agent does not advertise it. |
