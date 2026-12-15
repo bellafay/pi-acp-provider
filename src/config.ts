@@ -33,8 +33,6 @@ export type McpTransport = "stdio" | "http";
  * - `session`: ACP `systemPrompt` (append mode) on `session/new`, when the agent advertises it.
  */
 export type SystemPromptMode = "off" | "prompt" | "session";
-/** Official Antigravity ACP execution mode. */
-export type AcpExecutionMode = "default" | "accept-edits" | "auto" | "plan";
 
 /** One ACP agent: a command that speaks ACP over stdio. */
 export interface AcpAgentConfig {
@@ -49,8 +47,6 @@ export interface AcpAgentConfig {
 	authMethod: string | undefined;
 	/** Whether ACP permission requests from this agent are auto-approved. */
 	autoApproveTools?: boolean;
-	/** Optional ACP execution mode, supported by Antigravity. */
-	mode?: AcpExecutionMode;
 	/** Pi tools that have an equivalent native agent tool and should not be bridged. */
 	excludePiTools?: Array<string>;
 	piTools: PiToolsMode;
@@ -93,7 +89,7 @@ const DEFAULTS = {
 export const PI_MCP_SERVER = "pi";
 
 type AgentPreset = Partial<
-	Pick<AcpAgentConfig, "piTools" | "mcpTransport" | "systemPrompt" | "sessionMeta" | "ownToolsOffMeta" | "env" | "autoApproveTools" | "mode" | "excludePiTools">
+	Pick<AcpAgentConfig, "piTools" | "mcpTransport" | "systemPrompt" | "sessionMeta" | "ownToolsOffMeta" | "env" | "autoApproveTools" | "excludePiTools">
 >;
 
 /** What every ACP agent supports (the level of Antigravity and Mistral Vibe). */
@@ -120,7 +116,6 @@ export const AGENT_PRESETS: AgentPresets = {
 		piTools: "both",
 		mcpTransport: "http",
 		systemPrompt: "prompt",
-		mode: "auto",
 		autoApproveTools: false,
 		excludePiTools: ["google_search", "generate_image"],
 	},
@@ -184,10 +179,6 @@ function parseAgent(value: unknown): AcpAgentSettings | undefined {
 	}
 	if (typeof value.autoApproveTools === "boolean") {
 		agent.autoApproveTools = value.autoApproveTools;
-	}
-	const mode = oneOf(["default", "accept-edits", "auto", "plan"] as const, value.mode);
-	if (mode) {
-		agent.mode = mode;
 	}
 	if (isStringArray(value.excludePiTools)) {
 		agent.excludePiTools = value.excludePiTools;
@@ -295,7 +286,6 @@ function resolveAgent(id: string, agent: AcpAgentSettings, defaultAutoApproveToo
 		env: { ...preset.env, ...agent.env },
 		authMethod: agent.authMethod,
 		autoApproveTools: agent.autoApproveTools ?? preset.autoApproveTools ?? defaultAutoApproveTools,
-		mode: agent.mode ?? preset.mode,
 		excludePiTools: agent.excludePiTools ?? preset.excludePiTools ?? [],
 		piTools: agent.piTools ?? preset.piTools ?? BASELINE.piTools,
 		mcpTransport: agent.mcpTransport ?? preset.mcpTransport ?? BASELINE.mcpTransport,
