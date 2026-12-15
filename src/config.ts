@@ -33,6 +33,8 @@ export type McpTransport = "stdio" | "http";
  * - `session`: ACP `systemPrompt` (append mode) on `session/new`, when the agent advertises it.
  */
 export type SystemPromptMode = "off" | "prompt" | "session";
+/** Official Antigravity ACP execution mode. */
+export type AcpExecutionMode = "default" | "accept-edits" | "auto" | "plan";
 
 /** One ACP agent: a command that speaks ACP over stdio. */
 export interface AcpAgentConfig {
@@ -45,6 +47,12 @@ export interface AcpAgentConfig {
 	env: Record<string, string>;
 	/** `authenticate` method to use when the agent reports `auth_required`. */
 	authMethod: string | undefined;
+	/** Whether ACP permission requests from this agent are auto-approved. */
+	autoApproveTools?: boolean;
+	/** Optional ACP execution mode, supported by Antigravity. */
+	mode?: AcpExecutionMode;
+	/** Pi tools that have an equivalent native agent tool and should not be bridged. */
+	excludePiTools?: Array<string>;
 	piTools: PiToolsMode;
 	mcpTransport: McpTransport;
 	systemPrompt: SystemPromptMode;
@@ -85,7 +93,7 @@ const DEFAULTS = {
 export const PI_MCP_SERVER = "pi";
 
 type AgentPreset = Partial<
-	Pick<AcpAgentConfig, "piTools" | "mcpTransport" | "systemPrompt" | "sessionMeta" | "ownToolsOffMeta" | "env">
+	Pick<AcpAgentConfig, "piTools" | "mcpTransport" | "systemPrompt" | "sessionMeta" | "ownToolsOffMeta" | "env" | "autoApproveTools" | "mode" | "excludePiTools">
 >;
 
 /** What every ACP agent supports (the level of Antigravity and Mistral Vibe). */
@@ -105,6 +113,17 @@ export interface AgentPresets {
 }
 
 export const AGENT_PRESETS: AgentPresets = {
+	// Antigravity uses the official agy ACP runtime. Keep Pi context/tools visible,
+	// use native AGY search/image tools instead of duplicate Pi helper sessions,
+	// and prefer Auto mode with explicit approval for any remaining permission request.
+	agy: {
+		piTools: "both",
+		mcpTransport: "http",
+		systemPrompt: "prompt",
+		mode: "auto",
+		autoApproveTools: false,
+		excludePiTools: ["google_search", "generate_image"],
+	},
 	// Claude Code runs on Pi's tools alone: `tools: []` removes its built-ins,
 	// `strictMcpConfig` ignores MCP servers from its own config, the cloud
 	// connector loader is switched off by env, and Pi's server is pre-approved.
@@ -162,6 +181,16 @@ function parseAgent(value: unknown): AcpAgentSettings | undefined {
 	}
 	if (typeof value.authMethod === "string" && value.authMethod) {
 		agent.authMethod = value.authMethod;
+	}
+	if (typeof value.autoApproveTools === "boolean") {
+		agent.autoApproveTools = value.autoApproveTools;
+	}
+	const mode = oneOf(["default", "accept-edits", "auto", "plan"] as const, value.mode);
+	if (mode) {
+		agent.mode = mode;
+	}
+	if (isStringArray(value.excludePiTools)) {
+		agent.excludePiTools = value.excludePiTools;
 	}
 	const piTools = oneOf(["off", "both", "pi"] as const, value.piTools);
 	if (piTools) {
@@ -256,7 +285,7 @@ export function deepMerge(base: JsonObject, override: JsonObject): JsonObject {
 const mergeMeta = (base: JsonObject | undefined, override: JsonObject | undefined): JsonObject | undefined =>
 	base && override ? deepMerge(base, override) : (override ?? base);
 
-function resolveAgent(id: string, agent: AcpAgentSettings): AcpAgentConfig {
+function resolveAgent(id: string, agent: AcpAgentSettings, defaultAutoApproveTools: boolean): AcpAgentConfig {
 	const preset = presetFor(agent.command);
 	return {
 		id,
@@ -265,6 +294,9 @@ function resolveAgent(id: string, agent: AcpAgentSettings): AcpAgentConfig {
 		args: agent.args ?? [],
 		env: { ...preset.env, ...agent.env },
 		authMethod: agent.authMethod,
+		autoApproveTools: agent.autoApproveTools ?? preset.autoApproveTools ?? defaultAutoApproveTools,
+		mode: agent.mode ?? preset.mode,
+		excludePiTools: agent.excludePiTools ?? preset.excludePiTools ?? [],
 		piTools: agent.piTools ?? preset.piTools ?? BASELINE.piTools,
 		mcpTransport: agent.mcpTransport ?? preset.mcpTransport ?? BASELINE.mcpTransport,
 		systemPrompt: agent.systemPrompt ?? preset.systemPrompt ?? BASELINE.systemPrompt,
@@ -280,10 +312,10 @@ export function resolveConfig({
 	settings: AcpSettings;
 	env: Record<string, string | undefined>;
 }): AcpProviderConfig {
+	const autoApproveTools = parseBooleanFlag(env.ACP_AUTO_APPROVE) ?? settings.autoApproveTools ?? DEFAULTS.autoApproveTools;
 	return {
-		agents: Object.entries(settings.agents ?? {}).map(([id, agent]) => resolveAgent(id, agent)),
-		autoApproveTools:
-			parseBooleanFlag(env.ACP_AUTO_APPROVE) ?? settings.autoApproveTools ?? DEFAULTS.autoApproveTools,
+		agents: Object.entries(settings.agents ?? {}).map(([id, agent]) => resolveAgent(id, agent, autoApproveTools)),
+		autoApproveTools,
 		handshakeTimeoutMs: settings.handshakeTimeoutMs ?? DEFAULTS.handshakeTimeoutMs,
 		debug: parseBooleanFlag(env.ACP_DEBUG) ?? false,
 		nativeTools: parseBooleanFlag(env.ACP_NATIVE_TOOLS) ?? settings.nativeTools ?? DEFAULTS.nativeTools,
