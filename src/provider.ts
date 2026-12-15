@@ -208,7 +208,9 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		if (isPiToolPermission(agent, client, sessionId, params)) {
 			return { outcome: autoApprove(request) };
 		}
-		const outcome = await policy(request, { agent, signal });
+		const outcome = agent.autoApproveTools === false && !options.permissionPolicy
+			? autoReject(request)
+			: await policy(request, { agent, signal });
 		return { outcome: signal?.aborted ? { outcome: "cancelled" } : outcome };
 	};
 
