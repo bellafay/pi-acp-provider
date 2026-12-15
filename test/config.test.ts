@@ -23,7 +23,7 @@ void test("agents resolve with defaults for optional fields", () => {
 		}),
 		env: {},
 	});
-	const baseline = { autoApproveTools: true, mode: undefined, excludePiTools: [], piTools: "both", mcpTransport: "stdio", systemPrompt: "prompt", sessionMeta: undefined, ownToolsOffMeta: undefined };
+	const baseline = { autoApproveTools: true, excludePiTools: [], piTools: "both", mcpTransport: "stdio", systemPrompt: "prompt", sessionMeta: undefined, ownToolsOffMeta: undefined };
 	assert.deepEqual(config.agents, [
 		{ id: "copilot", name: "copilot", command: "copilot", args: ["--acp"], env: {}, authMethod: undefined, ...baseline },
 		{ id: "gemini", name: "Gemini", command: "gemini", args: [], env: { DEBUG: "0" }, authMethod: "oauth-personal", ...baseline },
