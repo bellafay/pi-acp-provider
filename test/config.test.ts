@@ -23,7 +23,7 @@ void test("agents resolve with defaults for optional fields", () => {
 		}),
 		env: {},
 	});
-	const baseline = { piTools: "both", mcpTransport: "stdio", systemPrompt: "prompt", sessionMeta: undefined, ownToolsOffMeta: undefined };
+	const baseline = { autoApproveTools: true, mode: undefined, excludePiTools: [], piTools: "both", mcpTransport: "stdio", systemPrompt: "prompt", sessionMeta: undefined, ownToolsOffMeta: undefined };
 	assert.deepEqual(config.agents, [
 		{ id: "copilot", name: "copilot", command: "copilot", args: ["--acp"], env: {}, authMethod: undefined, ...baseline },
 		{ id: "gemini", name: "Gemini", command: "gemini", args: [], env: { DEBUG: "0" }, authMethod: "oauth-personal", ...baseline },
@@ -90,6 +90,18 @@ void test("claude and codex presets apply by command name, and settings override
 	assert.deepEqual(custom?.sessionMeta, { claudeCode: { options: { allowedTools: ["mcp__pi"], model: "opus" } } });
 });
 
+void test("AGY preset keeps Pi context and tools while avoiding duplicate native helpers", () => {
+\tconst [agy] = resolveConfig({
+\t\tsettings: parseSettings({ agents: { agy: { command: "/opt/homebrew/bin/agy", args: ["acp"] } } }),
+\t\tenv: {},
+\t}).agents;
+\tassert.equal(agy?.piTools, "both");
+\tassert.equal(agy?.mcpTransport, "http");
+\tassert.equal(agy?.systemPrompt, "prompt");
+\tassert.equal(agy?.mode, "auto");
+\tassert.equal(agy?.autoApproveTools, false);
+\tassert.deepEqual(agy?.excludePiTools, ["google_search", "generate_image"]);
+});
 void test("invalid wiring values are dropped", () => {
 	assert.deepEqual(parseSettings({ agents: { a: { command: "a", piTools: "all", mcpTransport: "sse", systemPrompt: true } } }), {
 		agents: { a: { command: "a" } },
