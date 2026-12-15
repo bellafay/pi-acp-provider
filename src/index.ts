@@ -76,7 +76,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 		config,
 		log,
 		storedModels: loadStoredModels(log),
-		...(!config.autoApproveTools && { permissionPolicy: interactivePolicy(() => ui) }),
+		...(config.agents.some((agent) => agent.autoApproveTools === false) && { permissionPolicy: interactivePolicy(() => ui) }),
 		// Without the active mirror tool, Pi would answer the tool calls with "not found".
 		nativeTools: () => config.nativeTools && pi.getActiveTools().includes(ACP_TOOL_NAME),
 	});
