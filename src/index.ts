@@ -11,17 +11,22 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { autoReject, errorMessage, isRecord } from "./acp.ts";
+import { autoApprove, autoReject, errorMessage, isRecord } from "./acp.ts";
 import { loadSettings, resolveConfig } from "./config.ts";
 import { ACP_TOOL_NAME, createAcpToolDefinition } from "./native-tools.ts";
 import { ACP_PROVIDER_ID, createAcpProvider } from "./provider.ts";
 import type { PermissionPolicy } from "./provider.ts";
+import { createFileSessionStore } from "./session-store.ts";
+import { createAgyQuotaReader, formatUsageReport, isOfficialAgyCommand } from "./usage.ts";
 
 type PermissionUi = Pick<ExtensionUIContext, "select">;
 
 /** Asks the user via a select dialog; denies when no dialog-capable UI exists. */
 function interactivePolicy(getUi: () => PermissionUi | undefined): PermissionPolicy {
 	return async (request, { agent, signal }) => {
+		if (agent.autoApproveTools === true) {
+			return autoApprove(request);
+		}
 		const ui = getUi();
 		if (!ui) {
 			return autoReject(request);
@@ -72,10 +77,13 @@ export default function acpExtension(pi: ExtensionAPI): void {
 	const log = config.debug ? (message: string) => process.stderr.write(`[acp] ${message}\n`) : undefined;
 
 	let ui: PermissionUi | undefined;
+	const quotaReader = createAgyQuotaReader();
+	const sessionStore = createFileSessionStore(join(getAgentDir(), "acp-sessions.json"), log);
 	const handle = createAcpProvider({
 		config,
 		log,
 		storedModels: loadStoredModels(log),
+		sessionStore,
 		...(config.agents.some((agent) => agent.autoApproveTools === false) && { permissionPolicy: interactivePolicy(() => ui) }),
 		// Without the active mirror tool, Pi would answer the tool calls with "not found".
 		nativeTools: () => config.nativeTools && pi.getActiveTools().includes(ACP_TOOL_NAME),
@@ -121,6 +129,56 @@ export default function acpExtension(pi: ExtensionAPI): void {
 			},
 		});
 	}
+
+	pi.registerCommand("acp-usage", {
+		description: "Show ACP session token/context usage and official AGY quota (zero inference cost)",
+		handler: async (args, ctx) => {
+			const tokens = args.trim().split(/\s+/).filter(Boolean);
+			const forceRefresh = tokens.includes("--refresh");
+			const explicitAgent = tokens.find((token) => token !== "--refresh");
+			const activeAgentId =
+				explicitAgent ??
+				(ctx.model?.provider === ACP_PROVIDER_ID ? handle.agentFor(ctx.model.id) : undefined) ??
+				handle.usage()?.agentId ??
+				config.agents.find((candidate) => isOfficialAgyCommand(candidate.command))?.id ??
+				config.agents[0]?.id;
+			const agent = config.agents.find((candidate) => candidate.id === activeAgentId);
+			const snapshot = activeAgentId ? handle.usage(activeAgentId) : undefined;
+			const quota =
+				agent && isOfficialAgyCommand(agent.command)
+					? await quotaReader.readQuota(agent.command, agent.env, forceRefresh)
+					: undefined;
+			ctx.ui.notify(formatUsageReport(snapshot, quota), "info");
+		},
+	});
+
+	pi.registerCommand("acp-mode", {
+		description: "Switch ACP session mode for an agent (e.g. default, auto, accept-edits, plan)",
+		handler: async (args, ctx) => {
+			const tokens = args.trim().split(/\s+/).filter(Boolean);
+			const currentAgentId =
+				(ctx.model?.provider === ACP_PROVIDER_ID ? handle.agentFor(ctx.model.id) : undefined) ??
+				config.agents.find((candidate) => isOfficialAgyCommand(candidate.command))?.id ??
+				config.agents[0]?.id;
+			if (tokens.length === 0) {
+				const summary = config.agents
+					.map((agent) => `${agent.id}: mode=${agent.mode ?? "(agent default)"}, autoApproveTools=${String(agent.autoApproveTools)}`)
+					.join("\n");
+				ctx.ui.notify(summary || "No ACP agents configured.", "info");
+				return;
+			}
+			const [first, second] = tokens;
+			const targetIsAgent = config.agents.some((candidate) => candidate.id === first);
+			const targetAgentId = targetIsAgent ? first : currentAgentId;
+			const nextMode = targetIsAgent ? second : first;
+			if (!targetAgentId) {
+				ctx.ui.notify("No ACP agent available to configure.", "error");
+				return;
+			}
+			const result = handle.setAgentMode(targetAgentId, nextMode === "clear" ? undefined : nextMode);
+			ctx.ui.notify(result.message, result.ok ? "info" : "error");
+		},
+	});
 
 	pi.on("session_start", (event, ctx) => {
 		// A new Pi session (`/new`, `/resume`, `/fork`) gets new ACP sessions.

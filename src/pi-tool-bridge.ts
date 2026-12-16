@@ -135,7 +135,9 @@ export function createPiToolBridge(deps: {
 		const excluded = new Set(agent.excludePiTools ?? []);
 		const tools = getCurrentTools(context.messages).flatMap((tool) => {
 			// AGY has native search/image capabilities; avoid duplicate helper sessions.
-			if (excluded.has(tool.name)) return [];
+			if (excluded.has(tool.name)) {
+				return [];
+			}
 			if (tool.name === ACP_TOOL_NAME) {
 				return [];
 			}

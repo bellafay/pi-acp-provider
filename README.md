@@ -107,6 +107,9 @@ Per-agent keys:
 | `name` | no | Display name in the model picker and messages. Default: the key. |
 | `env` | no | Extra environment variables for the agent process. |
 | `authMethod` | no | ACP `authenticate` method id to use when the agent reports `auth_required` (see Auth below). |
+| `autoApproveTools` | no | Per-agent override of global `autoApproveTools`. Set `false` for interactive approval on this agent without changing others. |
+| `excludePiTools` | no | Pi tool names to hide from this agent's MCP tool list when the agent already provides native equivalents. |
+| `mode` | no | ACP session mode id to request when advertised by the agent (e.g. `default`, `auto`, `accept-edits`, `plan`). |
 | `piTools` | no | `both` (Pi's tools next to the agent's own), `pi` (Pi's tools only; needs `ownToolsOffMeta`), or `off`. |
 | `mcpTransport` | no | `stdio` or `http` for Pi's MCP server. `http` falls back to stdio when the agent does not advertise it. |
 | `systemPrompt` | no | `prompt` (in front of the first prompt), `session` (ACP `systemPrompt` on `session/new`; falls back to `prompt`), or `off`. |
@@ -122,8 +125,15 @@ and Mistral Vibe): `piTools: "both"`, `mcpTransport: "stdio"`,
 
 | Command | Preset |
 |---|---|
+| `agy` | `piTools: "both"`, `mcpTransport: "http"`, `systemPrompt: "prompt"`, `mode: "auto"`, `autoApproveTools: false`, `excludePiTools: ["google_search", "generate_image"]` |
 | `claude-agent-acp` | `piTools: "pi"` (`tools: []` and `strictMcpConfig` via `_meta.claudeCode.options`), `mcpTransport: "http"`, `systemPrompt: "session"`, `allowedTools: ["mcp__pi"]`, env `ENABLE_CLAUDEAI_MCP_SERVERS=0` (no claude.ai cloud connectors) and `DISABLE_AUTO_COMPACT=1` (Pi owns compaction; also stops the adapter's idle compaction) |
 | `codex-acp` | `piTools: "both"`, `mcpTransport: "http"`, `systemPrompt: "session"` |
+
+### Usage and mode commands
+
+- `/acp-usage [agentId] [--refresh]`: shows structured token/context usage for the active ACP session (fresh input, output, thinking, cached read, cached write, context used/window, session lifecycle, Pi vs native tool call counts) and, for official `agy` agents, reads non-inference account quota via `agy usage` (cached for 60s). Never triggers model inference.
+- `/acp-mode [agentId] <mode|clear>`: updates the desired ACP session mode (e.g. `default` for safe prompts, `auto` for low-friction edits/safe commands) for one agent without modifying other agents.
+- **Cross-restart session restoration**: when an agent advertises ACP `session/load` (including official `agy`), opaque session ids and hashed sync metadata (never prompts, messages, or credentials) are persisted to `~/.pi/agent/acp-sessions.json` (`0600`) so Pi can resume the ACP session after restart without resending history or unchanged Skills.
 
 Global keys:
 

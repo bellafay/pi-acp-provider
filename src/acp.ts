@@ -409,6 +409,8 @@ export interface AcpAgentCapabilities {
 	systemPrompt: boolean;
 	/** `_session/steering` injects a message into the running turn. */
 	steering: boolean;
+	/** `session/load` can restore an existing ACP session across processes. */
+	loadSession: boolean;
 }
 
 function parseCapabilities(record: JsonObject): AcpAgentCapabilities {
@@ -422,6 +424,7 @@ function parseCapabilities(record: JsonObject): AcpAgentCapabilities {
 		image: prompt.image === true,
 		systemPrompt: isRecord(session.systemPrompt),
 		steering: isRecord(meta.steering) && meta.steering.supported === true,
+		loadSession: caps.loadSession === true || caps.load_session === true || isRecord(session.load),
 	};
 }
 
@@ -467,14 +470,16 @@ export interface AcpSelect {
 	choices: Array<AcpChoice>;
 }
 
-/** The session settings the provider maps onto Pi; both are absent when the agent offers none. */
+/** The session settings the provider maps onto Pi; absent when the agent offers none. */
 export interface AcpSessionConfig {
 	model: AcpSelect | undefined;
 	/** `thought_level` config option: the agent's reasoning effort. */
 	thoughtLevel: AcpSelect | undefined;
+	/** `mode` config option (or legacy `modes`): the agent's execution/permission mode. */
+	mode: AcpSelect | undefined;
 }
 
-const emptySessionConfig = (): AcpSessionConfig => ({ model: undefined, thoughtLevel: undefined });
+const emptySessionConfig = (): AcpSessionConfig => ({ model: undefined, thoughtLevel: undefined, mode: undefined });
 
 function parseChoice(record: JsonObject, value: string): AcpChoice {
 	return { value, name: optionalString(record.name) ?? value, description: optionalString(record.description) };
@@ -526,35 +531,59 @@ function parseLegacyModels(value: unknown): AcpSelect | undefined {
 	return { configId: null, currentValue: optionalString(value.currentModelId), choices };
 }
 
+/** Legacy (pre-config-options) `modes: { availableModes, currentModeId }`. */
+function parseLegacyModes(value: unknown): AcpSelect | undefined {
+	if (!isRecord(value) || !Array.isArray(value.availableModes)) {
+		return undefined;
+	}
+	const choices = value.availableModes.flatMap((mode): Array<AcpChoice> =>
+		isRecord(mode) && typeof mode.id === "string"
+			? [parseChoice(mode, mode.id)]
+			: [],
+	);
+	return { configId: null, currentValue: optionalString(value.currentModeId), choices };
+}
+
 /**
- * Reads models and reasoning level from a `session/new` or
+ * Reads models, reasoning level, and mode from a `session/new`, `session/load`, or
  * `session/set_config_option` result (or a `config_option_update`).
- * `configOptions` wins over the legacy `models` field when both are present.
+ * `configOptions` wins over the legacy `models`/`modes` fields when both are present.
  */
 export function parseSessionConfig(result: unknown, previous: AcpSessionConfig = emptySessionConfig()): AcpSessionConfig {
 	if (!isRecord(result)) {
 		return previous;
 	}
 	const hasConfigOptions = Array.isArray(result.configOptions);
-	// A legacy model list only changes through `session/set_model`, so a
-	// configOptions snapshot without a model option leaves it in place.
+	// A legacy model/mode list only changes through `session/set_model` or `session/set_mode`, so a
+	// configOptions snapshot without that option leaves it in place.
 	const keptModel = !hasConfigOptions || previous.model?.configId === null ? previous.model : undefined;
+	const keptMode = !hasConfigOptions || previous.mode?.configId === null ? previous.mode : undefined;
 	return {
 		model: findSelect(result.configOptions, "model") ?? parseLegacyModels(result.models) ?? keptModel,
 		// Mistral Vibe names the category "thinking" instead of the spec's "thought_level".
 		thoughtLevel: hasConfigOptions
 			? (findSelect(result.configOptions, "thought_level") ?? findSelect(result.configOptions, "thinking"))
 			: previous.thoughtLevel,
+		mode: findSelect(result.configOptions, "mode") ?? parseLegacyModes(result.modes) ?? keptMode,
 	};
 }
 
-/** The session settings after a `config_option_update`, or null for other updates. */
+/** The session settings after a `config_option_update` or `current_mode_update`, or null for other updates. */
 export function parseConfigOptionUpdate(params: unknown, previous: AcpSessionConfig): AcpSessionConfig | null {
 	const update = updateOf(params);
-	return update?.sessionUpdate === "config_option_update" ? parseSessionConfig(update, previous) : null;
+	if (update?.sessionUpdate === "config_option_update") {
+		return parseSessionConfig(update, previous);
+	}
+	if (update?.sessionUpdate === "current_mode_update" && typeof update.currentModeId === "string" && previous.mode) {
+		return {
+			...previous,
+			mode: { ...previous.mode, currentValue: update.currentModeId },
+		};
+	}
+	return null;
 }
 
-/** What `session/new` answered: the new session's id and the settings it started with. */
+/** What `session/new` or `session/load` answered: the session's id and the settings it started with. */
 export interface NewSession {
 	sessionId: string;
 	config: AcpSessionConfig;
@@ -565,6 +594,14 @@ export function parseNewSessionResult(result: unknown): NewSession {
 		throw new Error("session/new did not return a sessionId");
 	}
 	return { sessionId: result.sessionId, config: parseSessionConfig(result) };
+}
+
+export function parseLoadSessionResult(result: unknown, requestedSessionId: string): NewSession {
+	if (!isRecord(result)) {
+		throw new Error("session/load returned an invalid result");
+	}
+	const sessionId = typeof result.sessionId === "string" && result.sessionId.length > 0 ? result.sessionId : requestedSessionId;
+	return { sessionId, config: parseSessionConfig(result) };
 }
 
 const STOP_REASONS = ["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"] as const;
@@ -581,22 +618,43 @@ export interface AcpUsage {
 	output: number;
 	cacheRead: number;
 	cacheWrite: number;
+	/** Reasoning/thinking tokens when reported by the agent; undefined when unavailable. */
+	thought?: number | undefined;
 }
 
 /** A token count as the agent reported it when positive and finite, else 0. */
 const tokenCount = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0);
 
+/** An optional token count: preserves 0 as reported, undefined when absent or invalid. */
+const optionalTokenCount = (value: unknown): number | undefined =>
+	typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+
 export function parsePromptUsage(result: unknown): AcpUsage | undefined {
-	const usage = isRecord(result) && isRecord(result.usage) ? result.usage : undefined;
+	if (!isRecord(result)) {
+		return undefined;
+	}
+	const antigravityMeta = isRecord(result._meta) && isRecord(result._meta.antigravity) ? result._meta.antigravity : undefined;
+	const turnUsage = antigravityMeta && isRecord(antigravityMeta.turnUsage) ? antigravityMeta.turnUsage : undefined;
+	const usage = isRecord(result.usage) ? result.usage : turnUsage;
 	if (!usage) {
 		return undefined;
 	}
-	return {
-		input: tokenCount(usage.inputTokens),
-		output: tokenCount(usage.outputTokens),
-		cacheRead: tokenCount(usage.cachedReadTokens),
-		cacheWrite: tokenCount(usage.cachedWriteTokens),
+	const thought =
+		optionalTokenCount(usage.thoughtTokens) ??
+		optionalTokenCount(usage.thinkingTokens) ??
+		optionalTokenCount(usage.reasoningTokens) ??
+		optionalTokenCount(turnUsage?.thoughtTokens) ??
+		optionalTokenCount(turnUsage?.thinkingTokens);
+	const parsed: AcpUsage = {
+		input: tokenCount(usage.inputTokens ?? turnUsage?.inputTokens),
+		output: tokenCount(usage.outputTokens ?? turnUsage?.outputTokens),
+		cacheRead: tokenCount(usage.cachedReadTokens ?? turnUsage?.cachedReadTokens),
+		cacheWrite: tokenCount(usage.cachedWriteTokens ?? turnUsage?.cachedWriteTokens),
 	};
+	if (thought !== undefined) {
+		parsed.thought = thought;
+	}
+	return parsed;
 }
 
 /**

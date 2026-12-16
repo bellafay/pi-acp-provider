@@ -49,6 +49,8 @@ export interface AcpAgentConfig {
 	autoApproveTools?: boolean;
 	/** Pi tools that have an equivalent native agent tool and should not be bridged. */
 	excludePiTools?: Array<string>;
+	/** ACP session mode id to request when the agent advertises it (e.g. "default", "auto", "accept-edits", "plan"). */
+	mode?: string | undefined;
 	piTools: PiToolsMode;
 	mcpTransport: McpTransport;
 	systemPrompt: SystemPromptMode;
@@ -89,7 +91,10 @@ const DEFAULTS = {
 export const PI_MCP_SERVER = "pi";
 
 type AgentPreset = Partial<
-	Pick<AcpAgentConfig, "piTools" | "mcpTransport" | "systemPrompt" | "sessionMeta" | "ownToolsOffMeta" | "env" | "autoApproveTools" | "excludePiTools">
+	Pick<
+		AcpAgentConfig,
+		"piTools" | "mcpTransport" | "systemPrompt" | "sessionMeta" | "ownToolsOffMeta" | "env" | "autoApproveTools" | "excludePiTools" | "mode"
+	>
 >;
 
 /** What every ACP agent supports (the level of Antigravity and Mistral Vibe). */
@@ -116,6 +121,7 @@ export const AGENT_PRESETS: AgentPresets = {
 		piTools: "both",
 		mcpTransport: "http",
 		systemPrompt: "prompt",
+		mode: "auto",
 		autoApproveTools: false,
 		excludePiTools: ["google_search", "generate_image"],
 	},
@@ -182,6 +188,9 @@ function parseAgent(value: unknown): AcpAgentSettings | undefined {
 	}
 	if (isStringArray(value.excludePiTools)) {
 		agent.excludePiTools = value.excludePiTools;
+	}
+	if (typeof value.mode === "string" && value.mode) {
+		agent.mode = value.mode;
 	}
 	const piTools = oneOf(["off", "both", "pi"] as const, value.piTools);
 	if (piTools) {
@@ -278,7 +287,7 @@ const mergeMeta = (base: JsonObject | undefined, override: JsonObject | undefine
 
 function resolveAgent(id: string, agent: AcpAgentSettings, defaultAutoApproveTools: boolean): AcpAgentConfig {
 	const preset = presetFor(agent.command);
-	return {
+	const resolved: AcpAgentConfig = {
 		id,
 		name: agent.name ?? id,
 		command: agent.command,
@@ -293,6 +302,11 @@ function resolveAgent(id: string, agent: AcpAgentSettings, defaultAutoApproveToo
 		sessionMeta: mergeMeta(preset.sessionMeta, agent.sessionMeta),
 		ownToolsOffMeta: mergeMeta(preset.ownToolsOffMeta, agent.ownToolsOffMeta),
 	};
+	const mode = agent.mode ?? preset.mode;
+	if (mode !== undefined) {
+		resolved.mode = mode;
+	}
+	return resolved;
 }
 
 export function resolveConfig({

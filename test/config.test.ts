@@ -48,11 +48,11 @@ void test("invalid settings values and agents are dropped", () => {
 });
 
 void test("agents without a preset get the baseline every ACP agent supports", () => {
-	const [vibe, agy] = resolveConfig({
-		settings: parseSettings({ agents: { vibe: { command: "vibe-acp" }, agy: { command: "agy", args: ["acp"] } } }),
+	const [vibe, custom] = resolveConfig({
+		settings: parseSettings({ agents: { vibe: { command: "vibe-acp" }, custom: { command: "custom-acp", args: ["--acp"] } } }),
 		env: {},
 	}).agents;
-	for (const agent of [vibe, agy]) {
+	for (const agent of [vibe, custom]) {
 		assert.equal(agent?.piTools, "both");
 		assert.equal(agent?.mcpTransport, "stdio");
 		assert.equal(agent?.systemPrompt, "prompt");
@@ -91,16 +91,16 @@ void test("claude and codex presets apply by command name, and settings override
 });
 
 void test("AGY preset keeps Pi context and tools while avoiding duplicate native helpers", () => {
-\tconst [agy] = resolveConfig({
-\t\tsettings: parseSettings({ agents: { agy: { command: "/opt/homebrew/bin/agy", args: ["acp"] } } }),
-\t\tenv: {},
-\t}).agents;
-\tassert.equal(agy?.piTools, "both");
-\tassert.equal(agy?.mcpTransport, "http");
-\tassert.equal(agy?.systemPrompt, "prompt");
-\tassert.equal(agy?.mode, "auto");
-\tassert.equal(agy?.autoApproveTools, false);
-\tassert.deepEqual(agy?.excludePiTools, ["google_search", "generate_image"]);
+	const [agy] = resolveConfig({
+		settings: parseSettings({ agents: { agy: { command: "/opt/homebrew/bin/agy", args: ["acp"] } } }),
+		env: {},
+	}).agents;
+	assert.equal(agy?.piTools, "both");
+	assert.equal(agy?.mcpTransport, "http");
+	assert.equal(agy?.systemPrompt, "prompt");
+	assert.equal(agy?.mode, "auto");
+	assert.equal(agy?.autoApproveTools, false);
+	assert.deepEqual(agy?.excludePiTools, ["google_search", "generate_image"]);
 });
 void test("invalid wiring values are dropped", () => {
 	assert.deepEqual(parseSettings({ agents: { a: { command: "a", piTools: "all", mcpTransport: "sse", systemPrompt: true } } }), {

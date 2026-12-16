@@ -13,7 +13,7 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
 import packageInfo from "../package.json" with { type: "json" };
-import { ACP_AUTH_REQUIRED, ACP_PROTOCOL_VERSION, RPC_INTERNAL_ERROR, errorMessage, isRecord, parseAvailableCommands, parseConfigOptionUpdate, parseInitializeResult, parseNewSessionResult, parsePromptUsage, parseRpcMessage, parseSessionConfig, parseSessionUpdate, parseSteerOutcome, parseStopReason, readLines } from "./acp.ts";
+import { ACP_AUTH_REQUIRED, ACP_PROTOCOL_VERSION, RPC_INTERNAL_ERROR, errorMessage, isRecord, parseAvailableCommands, parseConfigOptionUpdate, parseInitializeResult, parseLoadSessionResult, parseNewSessionResult, parsePromptUsage, parseRpcMessage, parseSessionConfig, parseSessionUpdate, parseSteerOutcome, parseStopReason, readLines } from "./acp.ts";
 import type { AcpAgentInfo, AcpCommand, AcpSessionConfig, AcpSessionUpdate, AcpStopReason, AcpUsage, JsonObject, JsonValue, RpcId } from "./acp.ts";
 import type { AcpAgentConfig } from "./config.ts";
 
@@ -106,6 +106,8 @@ interface SessionState extends SessionInstance {
 	initialModel: string | undefined;
 	/** `SessionSetup.key` this session was created with; "" for a bare session. */
 	setupKey: string;
+	/** Latest `usage_update` seen on this session, including out-of-turn updates after `session/new` or `session/load`. */
+	usage: { used: number; size: number | undefined } | undefined;
 }
 
 /** The current session of one conversation (`EnsureSessionOptions.conversation`). */
@@ -409,6 +411,93 @@ export class AcpClient {
 	}
 
 	/**
+	 * Attempts to restore a previously persisted ACP session via `session/load`.
+	 * Rebinds the conversation slot and MCP setup on success; throws if the agent does not
+	 * support `session/load` or rejects the session id.
+	 */
+	async loadSession(options: {
+		sessionId: string;
+		signal?: AbortSignal | undefined;
+		setup?: SessionSetup | undefined;
+		conversation?: string | undefined;
+	}): Promise<string> {
+		const { sessionId, signal, setup, conversation = "" } = options;
+		const info = await this.ensureReady(signal);
+		if (!info.capabilities.loadSession) {
+			throw new Error(`${this.options.agent.name} does not advertise session/load capability`);
+		}
+		const conn = this.conn;
+		if (!conn) {
+			throw new Error(`${this.options.agent.name} is not running`);
+		}
+		let slot = conn.slots.get(conversation);
+		if (!slot) {
+			conn.slots.set(conversation, (slot = { session: null, id: undefined, key: "", used: false, replacing: false, replacement: null }));
+		}
+		const key = setup?.key ?? "";
+		if (slot.session && slot.id === sessionId && slot.key === key) {
+			return await abortable(slot.session, signal);
+		}
+		if (slot.session) {
+			this.dropSession(conn, slot);
+		}
+		const owner = slot;
+		owner.key = key;
+		const rawParams = setup?.params(info) ?? {};
+		// `session/load` restores an existing session; omit `systemPrompt` so we do not duplicate or fail validation.
+		const loadParams: JsonObject = {};
+		for (const [k, v] of Object.entries(rawParams)) {
+			if (k !== "systemPrompt") {
+				loadParams[k] = v;
+			}
+		}
+		const loaded: Promise<string> = this.request(
+			"session/load",
+			{ sessionId, cwd: this.cwd, mcpServers: [], ...loadParams },
+			this.options.handshakeTimeoutMs,
+		).then(
+			(result) => {
+				const parsed = parseLoadSessionResult(result, sessionId);
+				conn.sessions.set(parsed.sessionId, {
+					[sessionInstanceBrand]: true,
+					config: parsed.config,
+					initialModel: parsed.config.model?.currentValue,
+					setupKey: key,
+					usage: conn.sessions.get(parsed.sessionId)?.usage,
+				});
+				if (owner.session === loaded) {
+					owner.id = parsed.sessionId;
+					owner.used = true;
+				}
+				setup?.settled?.(rawParams, parsed.sessionId);
+				return parsed.sessionId;
+			},
+			(error: unknown) => {
+				setup?.settled?.(rawParams, undefined);
+				if (owner.session === loaded) {
+					owner.session = null;
+					owner.id = undefined;
+					owner.used = false;
+				}
+				throw error;
+			},
+		);
+		owner.session = loaded;
+		return await abortable(loaded, signal);
+	}
+
+	/** Latest out-of-turn or in-turn `usage_update` recorded for a live session. */
+	sessionUsage(sessionId: string): { used: number; size: number | undefined } | undefined {
+		return this.conn?.sessions.get(sessionId)?.usage;
+	}
+
+	/** Whether `conversation` already has a live or pending session in the current agent process. */
+	hasSession(conversation = ""): boolean {
+		const session = this.conn?.slots.get(conversation)?.session;
+		return session !== null && session !== undefined;
+	}
+
+	/**
 	 * Waits for the conversation's current session's cancelled prompt, if any. When it does not answer
 	 * within the cancel grace, rejects it and ends the session so the next one starts clean; on the
 	 * second timeout in a row restarts the process instead.
@@ -569,7 +658,11 @@ export class AcpClient {
 		}
 		const timeout = this.options.handshakeTimeoutMs;
 		if (select.configId === null) {
-			await this.request("session/set_model", { sessionId, modelId: value }, timeout);
+			if (setting === "mode") {
+				await this.request("session/set_mode", { sessionId, modeId: value }, timeout);
+			} else {
+				await this.request("session/set_model", { sessionId, modelId: value }, timeout);
+			}
 			select.currentValue = value;
 			return;
 		}
@@ -685,7 +778,13 @@ export class AcpClient {
 			const { sessionId, config } = parseNewSessionResult(
 				await this.request("session/new", { cwd: this.cwd, mcpServers: [], ...extra }, this.options.handshakeTimeoutMs),
 			);
-			conn.sessions.set(sessionId, { [sessionInstanceBrand]: true, config, initialModel: config.model?.currentValue, setupKey });
+			conn.sessions.set(sessionId, {
+				[sessionInstanceBrand]: true,
+				config,
+				initialModel: config.model?.currentValue,
+				setupKey,
+				usage: undefined,
+			});
 			return sessionId;
 		};
 		try {
@@ -908,14 +1007,20 @@ export class AcpClient {
 				conn.commands.set(sessionId, commands);
 			}
 		}
+		const parsedUpdate = parseSessionUpdate(params);
+		if (conn && parsedUpdate?.type === "usage_update") {
+			const session = conn.sessions.get(sessionId);
+			if (session) {
+				session.usage = { used: parsedUpdate.used, size: parsedUpdate.size ?? session.usage?.size };
+			}
+		}
 		const turn = this.turns.get(sessionId);
 		if (!turn) {
 			return;
 		}
 		turn.onRawUpdate?.(params);
-		const update = parseSessionUpdate(params);
-		if (update) {
-			turn.onUpdate(update);
+		if (parsedUpdate) {
+			turn.onUpdate(parsedUpdate);
 		}
 	}
 

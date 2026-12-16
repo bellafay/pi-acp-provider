@@ -301,16 +301,27 @@ export function createModelCatalog({
 
 		// Re-read: switching models can change the offered reasoning levels.
 		const thoughtLevel = acp.sessionConfig(sessionId)?.thoughtLevel;
-		if (!thoughtLevel) {
-			return;
+		if (thoughtLevel) {
+			const level: ModelThinkingLevel = (streamOptions as SimpleStreamOptions | undefined)?.reasoning ?? "off";
+			const value = model.thinkingLevelMap?.[level] ?? thinkingLevelMap(thoughtLevel)[level];
+			if (typeof value !== "string" || !thoughtLevel.choices.some((choice) => choice.value === value)) {
+				log?.(`${agent.id}: no thought_level value for thinking level '${level}'; keeping the agent's setting`);
+			} else {
+				await acp.setSessionSetting(sessionId, "thoughtLevel", value, signal, instance);
+			}
 		}
-		const level: ModelThinkingLevel = (streamOptions as SimpleStreamOptions | undefined)?.reasoning ?? "off";
-		const value = model.thinkingLevelMap?.[level] ?? thinkingLevelMap(thoughtLevel)[level];
-		if (typeof value !== "string" || !thoughtLevel.choices.some((choice) => choice.value === value)) {
-			log?.(`${agent.id}: no thought_level value for thinking level '${level}'; keeping the agent's setting`);
-			return;
+
+		// Sync configured ACP session mode only when the agent advertises it.
+		if (agent.mode !== undefined) {
+			const modeSelect = acp.sessionConfig(sessionId)?.mode;
+			if (!modeSelect) {
+				log?.(`${agent.id}: agent does not advertise ACP session modes; ignoring mode '${agent.mode}'`);
+			} else if (!modeSelect.choices.some((choice) => choice.value === agent.mode)) {
+				log?.(`${agent.id}: mode '${agent.mode}' is not advertised by the agent; keeping '${modeSelect.currentValue ?? "default"}'`);
+			} else if (modeSelect.currentValue !== agent.mode) {
+				await acp.setSessionSetting(sessionId, "mode", agent.mode, signal, instance);
+			}
 		}
-		await acp.setSessionSetting(sessionId, "thoughtLevel", value, signal, instance);
 	}
 
 	/** Lists one agent's models from its own discovery session, without interactive sign-in. */

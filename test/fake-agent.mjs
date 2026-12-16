@@ -179,7 +179,7 @@ const sessionSettings = new Map();
 const settingsOf = (sessionId) => {
 	let settings = sessionSettings.get(sessionId);
 	if (!settings) {
-		sessionSettings.set(sessionId, (settings = { model: process.env.FAKE_DEFAULT_MODEL ?? "fast", thought: "medium" }));
+		sessionSettings.set(sessionId, (settings = { model: process.env.FAKE_DEFAULT_MODEL ?? "fast", thought: "medium", mode: "default" }));
 	}
 	return settings;
 };
@@ -209,6 +209,23 @@ const configOptions = (settings) => {
 						type: "select",
 						currentValue: levels.includes(settings.thought) ? settings.thought : levels[0],
 						options: levels.map((value) => ({ value, name: value })),
+					},
+				]
+			: []),
+		...(process.env.FAKE_MODES === "1"
+			? [
+					{
+						id: "mode",
+						name: "Mode",
+						category: "mode",
+						type: "select",
+						currentValue: settings.mode,
+						options: [
+							{ value: "default", name: "Default" },
+							{ value: "accept-edits", name: "Accept edits" },
+							{ value: "auto", name: "Auto" },
+							{ value: "plan", name: "Plan" },
+						],
 					},
 				]
 			: []),
@@ -506,10 +523,18 @@ async function handlePrompt(message) {
 			process.stdout.write(line.replace('"__SIZE__"', rawSize) + "\n");
 		}
 		update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
-		return reply(message.id, {
-			stopReason: "end_turn",
-			usage: { inputTokens: 10, outputTokens: 20, cachedReadTokens: 30_000, cachedWriteTokens: 40, totalTokens: 30_070 },
-		});
+		const thoughtTokens = process.env.FAKE_THOUGHT_TOKENS ? Number(process.env.FAKE_THOUGHT_TOKENS) : undefined;
+		const usage = {
+			inputTokens: 10,
+			outputTokens: 20,
+			cachedReadTokens: 30_000,
+			cachedWriteTokens: 40,
+			totalTokens: 30_070,
+		};
+		if (thoughtTokens !== undefined) {
+			usage.thoughtTokens = thoughtTokens;
+		}
+		return reply(message.id, { stopReason: "end_turn", usage });
 	}
 	if (text === "/context") {
 		update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "context: 42%" } });
@@ -860,13 +885,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			reply(message.id, {
 				protocolVersion: Number(process.env.FAKE_PROTOCOL ?? 1),
 				agentCapabilities: {
-					loadSession: false,
+					loadSession: process.env.FAKE_LOAD_SESSION === "1",
 					promptCapabilities: { image: true },
 					...(process.env.FAKE_MCP_HTTP === "1" && { mcpCapabilities: { http: true } }),
 					...(process.env.FAKE_SYSPROMPT === "1" && { sessionCapabilities: { systemPrompt: {} } }),
 				},
 				...(process.env.FAKE_STEERING === "1" && { _meta: { steering: { supported: true } } }),
-				agentInfo: { name: `fake-agent-${process.pid}`, version: "0.0.1" },
+				agentInfo: { name: process.env.FAKE_AGENT_NAME ?? `fake-agent-${process.pid}`, version: "0.0.1" },
 				authMethods: [{ id: "fake-login", name: "Fake login", description: "Pretend to sign in" }],
 			});
 			break;
@@ -911,9 +936,23 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 				}
 			}
 			break;
+		case "session/load":
+			if (process.env.FAKE_LOAD_SESSION !== "1") {
+				replyError(message.id, -32_601, "Method not found: session/load");
+			} else if (process.env.FAKE_FAIL_LOAD_SESSION === "1") {
+				replyError(message.id, -32_603, "fake session/load expired");
+			} else {
+				const { id, params } = message;
+				const sessionId = params.sessionId;
+				sessionParams.set(sessionId, params);
+				reply(id, { sessionId, ...sessionExtras(settingsOf(sessionId)) });
+				update(sessionId, { sessionUpdate: "usage_update", used: 420, size: 1_048_576 });
+			}
+			break;
 		case "session/set_config_option": {
 			const { configId, value } = message.params;
-			if (MODELS !== "config" || (configId !== "model" && configId !== "effort")) {
+			const allowed = configId === "model" || configId === "effort" || (process.env.FAKE_MODES === "1" && configId === "mode");
+			if (MODELS !== "config" || !allowed) {
 				replyError(message.id, -32_602, "unknown config option");
 				break;
 			}
@@ -927,7 +966,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			}
 			const apply = () => {
 				const settings = settingsOf(message.params.sessionId);
-				settings[configId === "model" ? "model" : "thought"] = value;
+				if (configId === "model") {
+					settings.model = value;
+				} else if (configId === "mode") {
+					settings.mode = value;
+				} else {
+					settings.thought = value;
+				}
 				if (process.env.FAKE_SETTINGS_APPLIED_LOG) {
 					appendFileSync(process.env.FAKE_SETTINGS_APPLIED_LOG, `${configId}=${value}\n`);
 				}

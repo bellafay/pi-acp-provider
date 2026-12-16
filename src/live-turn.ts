@@ -3,7 +3,7 @@ import type { ToolCall, Usage, UserMessage } from "@earendil-works/pi-ai";
 import { AcpRpcError } from "./acp-client.ts";
 import type { AcpClient, PromptResult, SessionInstance } from "./acp-client.ts";
 import { emptyToolContent, isFinalStatus, sameJson } from "./acp.ts";
-import type { AcpAgentInfo, AcpSessionUpdate, AcpToolContent, JsonObject } from "./acp.ts";
+import type { AcpAgentInfo, AcpSessionUpdate, AcpToolContent, AcpUsage, JsonObject } from "./acp.ts";
 import { PI_MCP_SERVER } from "./config.ts";
 import type { AcpAgentConfig } from "./config.ts";
 import { addUsage, failTurn, finishTurn, zeroUsage } from "./message-writer.ts";
@@ -18,9 +18,9 @@ import type { PendingSteers, SyncState } from "./session-sync.ts";
 /**
  * Tool names and titles agents give calls to Pi's MCP server, as observed:
  * Claude `mcp__pi__read`, Codex `mcp.pi.read`, Vibe `mcp_pi.read`,
- * Antigravity `mcp_pi_read` (titled "Run mcp_pi_read"), and `pi/read`.
+ * Antigravity `mcp_pi_read` (titled "Run mcp_pi_read" or "MCP Tool read"), and `pi/read`.
  */
-const PI_TOOL_REF = new RegExp(`(?:^|[\\s:(\\[])(?:mcp(?:__|[._])${PI_MCP_SERVER}(?:__|[._/])|${PI_MCP_SERVER}/)([\\w-]+)`);
+const PI_TOOL_REF = new RegExp(`(?:^|[\\s:(\\[])(?:mcp(?:__|[._])${PI_MCP_SERVER}(?:__|[._/])|${PI_MCP_SERVER}/|MCP Tool\\s+)([\\w-]+)`);
 /** A whole structured tool name (never a title) for a tool of Pi's MCP server, in the namings above. */
 export const PI_TOOL_NAME = new RegExp(`^(?:mcp(?:__|[._])${PI_MCP_SERVER}(?:__|[._/])|${PI_MCP_SERVER}/)(.+)$`);
 
@@ -141,6 +141,19 @@ interface TurnHost {
 	syncOf: (turn: LiveTurn) => SyncState | undefined;
 	reportedWindows: Map<string, number>;
 	onFinish: (turn: LiveTurn) => void;
+	onSettled?:
+		| ((
+				turn: LiveTurn,
+				summary: {
+					usage: AcpUsage | undefined;
+					contextUsed: number | undefined;
+					contextWindow: number | undefined;
+					piToolCalls: number;
+					nativeToolCalls: number;
+					finished: boolean;
+				},
+		  ) => void)
+		| undefined;
 	log: ((message: string) => void) | undefined;
 }
 
@@ -234,8 +247,14 @@ export class LiveTurn {
 	/** Every Pi tool call this turn handed to Pi: Pi answers each, even once its MCP request is gone. */
 	#issued = new Set<string>();
 	#usage: Usage = zeroUsage();
+	/** Unscaled raw ACP usage accumulated across prompts in this turn (preserves exact fresh-input vs cache split). */
+	#rawUsage: AcpUsage | undefined = undefined;
 	/** The agent's latest `usage_update.used`: what its context holds now. */
 	#contextUsed: number | undefined = undefined;
+	/** The agent's latest `usage_update.size`: context window size when reported. */
+	#contextWindow: number | undefined = undefined;
+	/** Count of Pi MCP tool calls issued during this turn. */
+	#piToolCalls = 0;
 	/** Told to the user when the turn ends in an error, after the error itself. */
 	#notice: string | undefined = undefined;
 	/** A token of the newest Pi request continuing this turn: only that one may attach once its awaits resume. */
@@ -441,6 +460,7 @@ export class LiveTurn {
 			notifyWaiters(entry, true);
 		}
 		const id = `pi_${randomUUID()}`;
+		this.#piToolCalls++;
 		this.#issued.add(id);
 		this.#host.syncOf(this)?.ours.add(id);
 		return new Promise<McpCallResult>((resolve) => {
@@ -645,6 +665,7 @@ export class LiveTurn {
 		if (event.type === "usage_update") {
 			this.#contextUsed = event.used;
 			if (event.size !== undefined) {
+				this.#contextWindow = event.size;
 				this.#host.reportedWindows.set(this.modelId, event.size);
 			}
 			return;
@@ -744,7 +765,21 @@ export class LiveTurn {
 	#settleTurn(outcome: TurnOutcome): void {
 		this.#running = false;
 		if ("result" in outcome && outcome.result.kind === "finished") {
-			addUsage(this.#usage, outcome.result.usage, this.#contextUsed);
+			const turnUsage = outcome.result.usage;
+			if (turnUsage) {
+				if (!this.#rawUsage) {
+					this.#rawUsage = { ...turnUsage };
+				} else {
+					this.#rawUsage.input += turnUsage.input;
+					this.#rawUsage.output += turnUsage.output;
+					this.#rawUsage.cacheRead += turnUsage.cacheRead;
+					this.#rawUsage.cacheWrite += turnUsage.cacheWrite;
+					if (turnUsage.thought !== undefined) {
+						this.#rawUsage.thought = (this.#rawUsage.thought ?? 0) + turnUsage.thought;
+					}
+				}
+			}
+			addUsage(this.#usage, turnUsage, this.#contextUsed);
 		}
 		const next = this.#queued.shift();
 		if (next && endedCleanly(outcome) && !this.controller.signal.aborted) {
@@ -755,11 +790,23 @@ export class LiveTurn {
 		this.#queued.length = 0;
 		this.#bindAbort(undefined);
 		this.#outcome = outcome;
+		let nativeToolCalls = 0;
 		// Mirrored calls the agent never finalized end with what it last reported.
 		for (const entry of this.#tools.values()) {
+			if (!entry.piOwned) {
+				nativeToolCalls++;
+			}
 			notifyWaiters(entry, true);
 		}
 		this.#settleAllPiCalls("The turn ended before Pi ran this tool.");
+		this.#host.onSettled?.(this, {
+			usage: this.#rawUsage,
+			contextUsed: this.#contextUsed ?? this.acp.sessionUsage(this.sessionId)?.used,
+			contextWindow: this.#contextWindow ?? this.acp.sessionUsage(this.sessionId)?.size ?? this.#host.reportedWindows.get(this.modelId),
+			piToolCalls: this.#piToolCalls,
+			nativeToolCalls,
+			finished: "result" in outcome && outcome.result.kind === "finished",
+		});
 		if (this.#attached) {
 			this.#attached.finish(outcome);
 		} else if (this.controller.signal.aborted) {

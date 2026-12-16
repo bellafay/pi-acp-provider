@@ -49,8 +49,12 @@ import type { PromptPart, SentBlock, SyncState } from "./session-sync.ts";
 import { createTurnStore } from "./live-turn.ts";
 import type { Continuation, LiveTurn } from "./live-turn.ts";
 import { createPiToolBridge } from "./pi-tool-bridge.ts";
+import { restoreSyncState, serializeSyncState } from "./session-store.ts";
+import type { SessionStore } from "./session-store.ts";
 import { conversation, messageKey, tagged, transcriptOf, userBlocks } from "./transcript.ts";
 import type { AcpContentBlock } from "./transcript.ts";
+import { recordTurnUsage } from "./usage.ts";
+import type { AcpSessionLifecycle, AcpUsageSnapshot } from "./usage.ts";
 
 export { piToolRef } from "./live-turn.ts";
 export { ACP_PROVIDER_ID } from "./models.ts";
@@ -77,6 +81,13 @@ export interface AcpProviderOptions {
 	maxLineBytes?: number;
 	/** Records of the persisted catalogue, listed from registration instead of after Pi's first model refresh. */
 	storedModels?: ReadonlyArray<unknown> | undefined;
+	/** Optional safe store for persisting non-sensitive ACP session ids across restarts. */
+	sessionStore?: SessionStore | undefined;
+}
+
+export interface ModeUpdateResult {
+	ok: boolean;
+	message: string;
 }
 
 export interface AcpProviderHandle {
@@ -87,6 +98,12 @@ export interface AcpProviderHandle {
 	agentFor(modelId: string): string | undefined;
 	/** Slash commands the agent's current session advertised; empty until it has started. */
 	commands(agentId: string): Promise<Array<AcpCommand>>;
+	/** Latest structured usage snapshot for `agentId` (or the most recently updated agent), zero inference cost. */
+	usage(agentId?: string): AcpUsageSnapshot | undefined;
+	/** Latest structured usage snapshots across all agents that have run. */
+	allUsage(): Array<AcpUsageSnapshot>;
+	/** Updates the desired ACP session mode for one agent without touching any other agent's config. */
+	setAgentMode(agentId: string, mode: string | undefined): ModeUpdateResult;
 	/** Resolves a mirrored tool call once its agent reports a final status (the mirror tool's `execute`). */
 	awaitTool: AwaitTool;
 	/** Kills all agent processes; the provider respawns them if used again. */
@@ -174,11 +191,66 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 	const clients = new Map<string, AcpClient>();
 	/** What each ACP session has seen, by `turnKey(agent id, session id)`: session ids collide across agents. */
 	const sync = new Map<string, SyncState>();
+	/** Lifecycle status of each live ACP session (new / reused / resumed / rebuilt), by `turnKey(agent id, session id)`. */
+	const lifecycles = new Map<string, AcpSessionLifecycle>();
+	/** Latest structured usage snapshot per agent id, updated without triggering inference. */
+	const usageSnapshots = new Map<string, AcpUsageSnapshot>();
+	let lastActiveAgentId: string | undefined;
 	const pendingSteers = new PendingSteers();
 	// WARN: session ids repeat once an agent respawns, and a turn parked at a Pi tool call outlives its
 	// process; routing and sync lookups must match the session instance, never the id alone.
 	const syncOf = (turn: LiveTurn): SyncState | undefined => (isCurrent(turn) ? sync.get(turnKey(turn.agent.id, turn.sessionId)) : undefined);
-	const turns = createTurnStore({ pendingSteers, syncOf, reportedWindows, log });
+	const turns = createTurnStore({
+		pendingSteers,
+		syncOf,
+		reportedWindows,
+		onSettled: (turn, summary) => {
+			const sessionKey = turnKey(turn.agent.id, turn.sessionId);
+			const lifecycle = lifecycles.get(sessionKey) ?? "new";
+			const mode = turn.acp.sessionConfig(turn.sessionId)?.mode?.currentValue ?? turn.agent.mode;
+			const nextSnapshot = recordTurnUsage(usageSnapshots.get(turn.agent.id), {
+				agentId: turn.agent.id,
+				agentName: turn.agent.name,
+				modelId: turn.modelId,
+				acpSessionId: turn.sessionId,
+				sessionLifecycle: lifecycle,
+				mode,
+				contextUsed: summary.contextUsed,
+				contextWindow: summary.contextWindow,
+				usage: summary.usage,
+				piToolCalls: summary.piToolCalls,
+				nativeToolCalls: summary.nativeToolCalls,
+			});
+			usageSnapshots.set(turn.agent.id, nextSnapshot);
+			lastActiveAgentId = turn.agent.id;
+			// After its first completed turn, subsequent turns on the same ACP session are "reused".
+			if (summary.finished) {
+				lifecycles.set(sessionKey, "reused");
+				const sep = turn.key.indexOf("\u0000");
+				const conversationId = sep >= 0 ? turn.key.slice(sep + 1) : "";
+				const state = syncOf(turn);
+				const info = turn.acp.info;
+				const setupKey = turn.acp.sessionSetupKey(turn.sessionId);
+				if (options.sessionStore && conversationId && state && info && setupKey !== undefined) {
+					options.sessionStore.save(
+						serializeSyncState(
+							{
+								acpSessionId: turn.sessionId,
+								agentId: turn.agent.id,
+								conversationId,
+								cwd,
+								runtimeName: info.name,
+								runtimeVersion: info.version,
+								setupKey,
+							},
+							state,
+						),
+					);
+				}
+			}
+		},
+		log,
+	});
 	const bridge = createPiToolBridge({ findLive: (predicate) => turns.find(predicate), isCurrent, keysInUse: () => turns.keysInUse(), log });
 	const { isPiToolPermission, mcpServer, updateServedTools, sessionSetup } = bridge;
 
@@ -240,7 +312,9 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			// best, so an isolated client's ended session could share an id with a live main one.
 			client = newClient(agent, cwd, {
 				onSessionEnd: (sessionId) => {
-					sync.delete(turnKey(agent.id, sessionId));
+					const sessionKey = turnKey(agent.id, sessionId);
+					sync.delete(sessionKey);
+					lifecycles.delete(sessionKey);
 					bridge.revokeSessionNonces(agent, sessionId);
 				},
 			});
@@ -266,8 +340,54 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		signal.throwIfAborted();
 		let promptInSession = false;
 		const setup = sessionSetup(agent, acp, server, key, systemPrompt, () => (promptInSession = true));
-		let sessionId = await acp.ensureSession({ signal, setup, conversation: conversationId });
-		let known = sync.get(turnKey(agent.id, sessionId));
+
+		let sessionId: string | undefined;
+		let known: SyncState | undefined;
+		let lifecycle: AcpSessionLifecycle = "new";
+
+		// Cross-restart restoration via ACP `session/load` when supported and validated.
+		const saved = !acp.hasSession(conversationId) && conversationId ? options.sessionStore?.get(agent.id, conversationId) : undefined;
+		if (saved) {
+			const readyInfo = acp.info ?? (await acp.ensureReady(signal));
+			const compatible =
+				readyInfo.capabilities.loadSession &&
+				saved.cwd === cwd &&
+				saved.runtimeName === readyInfo.name &&
+				saved.runtimeVersion === readyInfo.version &&
+				saved.setupKey === setup.key;
+			if (compatible) {
+				const candidateState = restoreSyncState(saved, systemPrompt);
+				if (!diverged(candidateState, messages)) {
+					try {
+						sessionId = await acp.loadSession({ sessionId: saved.acpSessionId, signal, setup, conversation: conversationId });
+						known = candidateState;
+						lifecycle = "resumed";
+						log?.(`${agent.id}: resumed persisted ACP session ${sessionId} via session/load`);
+					} catch (error) {
+						signal.throwIfAborted();
+						log?.(`${agent.id}: session/load failed for ${saved.acpSessionId} (${errorMessage(error)}); creating a fresh session`);
+						options.sessionStore?.delete(agent.id, conversationId);
+						lifecycle = "rebuilt";
+					}
+				} else {
+					log?.(`${agent.id}: Pi history diverged from persisted session ${saved.acpSessionId}; creating a fresh session`);
+					options.sessionStore?.delete(agent.id, conversationId);
+					lifecycle = "rebuilt";
+				}
+			} else {
+				options.sessionStore?.delete(agent.id, conversationId);
+			}
+		}
+
+		if (sessionId === undefined) {
+			const hadLive = acp.hasSession(conversationId);
+			sessionId = await acp.ensureSession({ signal, setup, conversation: conversationId });
+			known = sync.get(turnKey(agent.id, sessionId));
+			if (hadLive && known) {
+				lifecycle = "reused";
+			}
+		}
+
 		// WHY: the client keeps a used session whatever its key, so one opened while Pi's MCP server was
 		// down would never gain Pi's tools; a new session seeded from Pi's history does.
 		const rewired = acp.sessionSetupKey(sessionId) !== setup.key;
@@ -278,13 +398,20 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 					: `${agent.id}: Pi history diverged from session ${sessionId}; starting a new session`,
 			);
 			sync.delete(turnKey(agent.id, sessionId));
+			lifecycles.delete(turnKey(agent.id, sessionId));
+			if (conversationId) {
+				options.sessionStore?.delete(agent.id, conversationId);
+			}
 			acp.resetSession(cwd, conversationId);
 			promptInSession = false;
 			sessionId = await acp.ensureSession({ signal, setup, conversation: conversationId });
 			known = undefined;
+			lifecycle = "rebuilt";
 		}
 		const state = known ?? newSyncState(promptInSession ? systemPrompt : "");
-		sync.set(turnKey(agent.id, sessionId), state);
+		const sessionKey = turnKey(agent.id, sessionId);
+		sync.set(sessionKey, state);
+		lifecycles.set(sessionKey, lifecycle);
 		keepConfirmed(state, messages);
 		const info = acp.info ?? (await acp.ensureReady(signal));
 		const instance = acp.instance(sessionId);
@@ -708,6 +835,24 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		agentFor: (modelId) => parseModelId(modelId, agents)?.agent.id,
 		awaitTool: turns.awaitTool,
 		commands: async (agentId) => (await clients.get(agentId)?.currentCommands()) ?? [],
+		usage(agentId?: string): AcpUsageSnapshot | undefined {
+			const targetId = agentId ?? lastActiveAgentId;
+			return targetId ? usageSnapshots.get(targetId) : undefined;
+		},
+		allUsage: () => [...usageSnapshots.values()],
+		setAgentMode(agentId: string, mode: string | undefined): ModeUpdateResult {
+			const agent = agents.get(agentId);
+			if (!agent) {
+				return { ok: false, message: `Unknown ACP agent '${agentId}'.` };
+			}
+			agent.mode = mode;
+			return {
+				ok: true,
+				message: mode
+					? `${agent.name} ACP session mode set to '${mode}' (applies on next turn if advertised by the agent).`
+					: `${agent.name} ACP session mode override cleared.`,
+			};
+		},
 		dispose(): void {
 			turns.abortAll();
 			for (const client of clients.values()) {
@@ -715,6 +860,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			}
 			clients.clear();
 			sync.clear();
+			lifecycles.clear();
 			pendingSteers.clear();
 			bridge.dispose();
 		},
